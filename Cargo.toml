@@ -1,0 +1,15 @@
+# AliDesk is a workspace of its own, with everything it needs inside this folder
+[workspace]
+members = [
+    "protocol",
+]
+# Edition 2024's resolver: a workspace with no package at its root has to say which one
+resolver = "3"
+
+# The version of AliDesk, which all of it has
+[workspace.package]
+version = "0.1.0"
+
+[workspace.dependencies]
+# The code calls it by this name
+remote_protocol = { package = "alidesk_protocol", path = "protocol" }
