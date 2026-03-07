@@ -1,0 +1,64 @@
+[package]
+name = "alidesk_session"
+version.workspace = true
+edition = "2024"
+description = "A Wayland compositor without a screen that runs a desktop and sends it to the AliDesk viewer"
+
+[[bin]]
+name = "alidesk-session"
+path = "src/main.rs"
+
+# Only where scripts/check_xfce.sh runs it, which is a container: `cargo test` alone does not even try, as it is not to
+# start XFCE on the machine of who develops this
+[[test]]
+name = "xfce"
+test = false
+
+# The same with GNOME, and scripts/check_gnome.sh
+[[test]]
+name = "gnome"
+test = false
+
+[features]
+default = ["h264"]
+# What moves in a window goes to the desktop as video (H.264), made with our own FFmpeg
+# (scripts/build_ffmpeg.sh, into build/ffmpeg): its libavcodec and libavutil, with their headers, and
+# clang to read them. It is under the LGPL, which the one of the system is not. Without it
+# (--no-default-features) nothing of FFmpeg is needed or linked, and everything goes with nothing lost, as LZ4
+h264 = ["dep:ffmpeg-sys-next"]
+
+[dependencies]
+remote_protocol = { workspace = true }
+# The Wayland side: what talks to the apps, and the graphics card of the node through OpenGL ES, to read
+# what they draw with it, and X11's own protocol, for the clipboard of the X server. No screen and no
+# input devices
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend", "backend_egl", "renderer_gl", "x11rb_event_source",
+] }
+# The loop Smithay runs in, which is used through it: only to have the signals in it too
+calloop = { version = "0.14", features = ["signals"] }
+# X11's protocol, which is used through Smithay too: only to have in it who owns the clipboard (XFIXES), which
+# keyboards there are (XInput) and that one was changed (XKB), which modes its screen has (RandR), where who draws the
+# desktop does it (Composite), and to tell whether two are the same
+x11rb = { version = "0.13", features = ["composite", "extra-traits", "randr", "xfixes", "xinput", "xkb"] }
+# Only for wl_drm, a protocol Smithay does not bring (src/wl_drm.rs)
+wayland-scanner = "0.31"
+# The desktop side: a WebSocket, which is what a browser can open
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", features = ["sink"] }
+# The sound: Opus, with libopus, built from its source along with this (it takes cmake and a C compiler;
+# nothing of it is needed where the compositor runs)
+opus = "0.4"
+# What the pipes of the sound server and its processes need of the system
+libc = "0.2"
+# D-Bus, by which GNOME is told what is done in it. All of it is Rust: no library of the system
+zbus = "5"
+# The encoders of H.264: the one of the graphics card (NVENC, VA-API) or the one that uses the
+# processor (OpenH264), all through libavcodec. Only what encodes: no files, filters or devices. These are
+# the functions of FFmpeg as they are in C, read from the headers in FFMPEG_DIR (.cargo/config.toml)
+ffmpeg-sys-next = { version = "9", optional = true, default-features = false, features = ["avcodec"] }
+
+[dev-dependencies]
+# For the keys an app of the tests strikes
+x11rb = { version = "0.13", features = ["xtest"] }

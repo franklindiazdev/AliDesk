@@ -2,6 +2,7 @@
 [workspace]
 members = [
     "protocol",
+    "session",
 ]
 # Edition 2024's resolver: a workspace with no package at its root has to say which one
 resolver = "3"
