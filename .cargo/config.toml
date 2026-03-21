@@ -1,0 +1,4 @@
+# The FFmpeg AliDesk is linked with is its own, under the LGPL (scripts/build_ffmpeg.sh), not the one of
+# the system. A FFMPEG_DIR in the environment wins over this
+[env]
+FFMPEG_DIR = { value = "build/ffmpeg", relative = true }

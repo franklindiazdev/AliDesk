@@ -1,0 +1,11 @@
+For FFmpeg 9.1: OpenH264 is not to start a video again by itself when what is seen changes a lot, and it has no option for that
+--- a/libavcodec/libopenh264enc.c
++++ b/libavcodec/libopenh264enc.c
+@@ -149,6 +149,7 @@
+     param.iTemporalLayerNum          = 1;
+     param.iSpatialLayerNum           = 1;
+     param.bEnableDenoise             = 0;
++    param.bEnableSceneChangeDetect   = 0;
+     param.bEnableBackgroundDetection = 1;
+     param.bEnableAdaptiveQuant       = 1;
+     param.bEnableFrameSkip           = s->skip_frames;
