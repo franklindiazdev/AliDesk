@@ -1,0 +1,11 @@
+# Trunk configuration (compiles the page to WASM). Every path here is relative to this folder, where it
+# is run: `trunk build --release` leaves in dist/ what the service serves
+
+[serve]
+# `trunk serve` has the page alone, with no desktop to connect to
+port = 7901
+
+[watch]
+# Only what the page is built from: this crate, the protocol it shares with the session, and the
+# workspace's Cargo.toml and Cargo.lock
+watch = [".", "../protocol", "../Cargo.toml", "../Cargo.lock"]

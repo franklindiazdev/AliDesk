@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AliDesk</title>
+    <!-- No icon yet: said so, or the browser asks the site for one that isn't there -->
+    <link rel="icon" href="data:," />
+
+    <!-- Trunk compiles the page to WASM and loads it here -->
+    <link data-trunk rel="rust" href="Cargo.toml" />
+    <!-- And leaves these beside the page: what goes on in other threads than its own (web/remote_sound.js) -->
+    <link data-trunk rel="copy-file" href="web/remote_sound_worker.js" />
+    <link data-trunk rel="copy-file" href="web/remote_sound_worklet.js" />
+
+    <style>
+        /* The desktop fills the whole page, with no margins or scroll bars */
+        html, body {
+            margin: 0;
+            height: 100%;
+            overflow: hidden;
+            background: #000;
+        }
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+        /* What a notice says */
+        .notice {
+            max-width: 560px;
+            margin: 12vh auto 0;
+            padding: 0 16px;
+            color: #ddd;
+            font: 16px/1.5 system-ui, sans-serif;
+        }
+        .notice h1 {
+            font-weight: 300;
+            text-align: center;
+        }
+        .notice code {
+            color: #fff;
+        }
+        .notice .detail {
+            color: #888;
+            font-size: 13px;
+            overflow-wrap: anywhere;
+        }
+        /* They go over the whole page, the canvas included, whatever is left on it. In a small window they scroll,
+           which the page does not */
+        .cover {
+            position: fixed;
+            inset: 0;
+            z-index: 10;
+            overflow: auto;
+            background: #000;
+            text-align: center;
+            outline: none;
+        }
+        #no_webgl {
+            text-align: start;
+        }
+        .cover button {
+            padding: 8px 28px;
+            border: 0;
+            border-radius: 6px;
+            background: #c84214;
+            color: #fff;
+            font: inherit;
+            cursor: pointer;
+        }
+        .cover form button {
+            background: #333;
+        }
+        /* Over the desktop, which goes on: at its top, and only as big as what they say. The one over the other, if
+           there are two */
+        #devices {
+            position: fixed;
+            top: 12px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 5;
+            box-sizing: border-box;
+            width: max-content;
+            max-width: min(560px, 100% - 24px);
+        }
+        .device {
+            margin-bottom: 8px;
+            padding: 12px 16px;
+            border: 1px solid #555;
+            border-radius: 6px;
+            background: #1b1b1b;
+            color: #ddd;
+            font: 14px/1.5 system-ui, sans-serif;
+        }
+        .device p {
+            margin: 0 0 8px;
+        }
+        .device button {
+            padding: 4px 14px;
+            border: 0;
+            border-radius: 6px;
+            background: #444;
+            color: #fff;
+            font: inherit;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+    <!-- eframe draws the desktop here -->
+    <canvas id="the_canvas_id"></canvas>
+
+    <!-- An app wants the microphone or the webcam of who is here, and the browser does not give it: why, and what can be
+         done, is put in by web/remote_display.js (`remote_display_lacks`) -->
+    <div id="devices">
+        <div id="no_microphone" class="device" role="status" hidden>
+            <p>A program of the desktop is recording, but it only hears silence: <span></span></p>
+            <button type="button">Try again</button>
+            <button type="button">Close</button>
+        </div>
+        <div id="no_webcam" class="device" role="status" hidden>
+            <p>A program of the desktop is using the webcam, but it only sees black: <span></span></p>
+            <button type="button">Try again</button>
+            <button type="button">Close</button>
+        </div>
+    </div>
+
+    <!-- If the browser has no WebGL, eframe can't draw: main.rs removes the canvas and shows this -->
+    <div id="no_webgl" class="cover" hidden>
+        <div class="notice">
+            <h1>AliDesk</h1>
+            <p>This browser can't display the desktop: it needs WebGL, which isn't available right now,
+                usually because the browser can't use the graphics card.</p>
+            <ul>
+                <li>Quit the browser completely and open it again (in Chrome: <code>chrome://restart</code>).
+                    If the graphics card fails, Chrome stops using it until it restarts.</li>
+                <li>Make sure hardware acceleration is turned on
+                    (in Chrome: Settings → System → “Use graphics acceleration when available”).</li>
+                <li>In <code>chrome://gpu</code>, “WebGL” should say “Hardware accelerated”.</li>
+                <li>If nothing changes, try another browser.</li>
+            </ul>
+            <p class="detail">Details: <span id="no_webgl_detail"></span></p>
+        </div>
+    </div>
+
+    <!-- The notices that take the place of the desktop (src/notice.rs), one at the most. The first button of each
+         reloads the page.
+         The desktop is over for this page, as its session said when it closed the connection: another page
+         took it, or it ended, or it failed (`Over` in src/devices/remote_display.rs) -->
+    <div id="taken" class="cover" hidden>
+        <div class="notice">
+            <h1>AliDesk</h1>
+            <p>This desktop is now open in another window or on another computer.</p>
+            <p><button type="button">Use it here</button></p>
+            <!-- For who left it open here and has it elsewhere now. Only shown in a page that came over https:
+                 with no https there is no login (service/examples/try_desktop.rs). A browser has one login, in all
+                 its windows -->
+            <form method="post" action="/logout" hidden>
+                <p>If the other window is in this same browser, logging out closes the desktop there too. The programs
+                    that are open in it go on.</p>
+                <button>Log out</button>
+            </form>
+        </div>
+    </div>
+    <div id="ended" class="cover" hidden>
+        <div class="notice">
+            <h1>AliDesk</h1>
+            <p>This desktop has ended, and the programs that were open in it with it.</p>
+            <p><button type="button">Open it again</button></p>
+        </div>
+    </div>
+    <div id="failed" class="cover" hidden>
+        <div class="notice">
+            <h1>AliDesk</h1>
+            <p>Something went wrong with this desktop, and it is over.</p>
+            <p>The administrator of this machine can see why in its log.</p>
+            <p><button type="button">Open it again</button></p>
+        </div>
+    </div>
+    <!-- Its session is of another version, which this page can't talk to (`Over::OtherVersion`): AliDesk was updated
+         with the desktop open, or with this page open. To log out does not end a desktop: the next login has the
+         same one -->
+    <div id="other_version" class="cover" hidden>
+        <div class="notice">
+            <h1>AliDesk</h1>
+            <p>This desktop is of another version of AliDesk, and this page can't show it. If the page was open from
+                before AliDesk was updated, reloading it is enough.</p>
+            <p><button type="button">Reload</button></p>
+            <p>If it says the same again, it is the desktop that is from before. It goes on, with the programs that are
+                open in it, but it can't be seen here any more. For a new one, an administrator of the computer has to
+                end it, with <code>sudo alidesk stop</code> and the name of your user: what was not saved in it is
+                lost.</p>
+            <form method="post" action="/logout" hidden><button>Log out</button></form>
+        </div>
+    </div>
+    <!-- There has been nobody there for a while (`RemoteDisplay::unreachable`): the only one that goes by itself. It
+         has the keyboard while it is up, and none of its buttons does (src/notice.rs) -->
+    <div id="unreachable" class="cover" tabindex="-1" hidden>
+        <div class="notice">
+            <h1>AliDesk</h1>
+            <p>AliDesk can't be reached. It goes on trying.</p>
+            <p><button type="button">Reload</button></p>
+            <form method="post" action="/logout" hidden><button>Log out</button></form>
+        </div>
+    </div>
+    <!-- The browser lost its connection to the graphics card with the desktop open (src/graphics_lost.rs) -->
+    <div id="graphics_lost" class="cover" hidden>
+        <div class="notice">
+            <h1>AliDesk</h1>
+            <p>The browser lost its connection to the graphics card. The desktop goes on: reload the page to
+                see it again.</p>
+            <p><button type="button">Reload</button></p>
+        </div>
+    </div>
+</body>
+</html>

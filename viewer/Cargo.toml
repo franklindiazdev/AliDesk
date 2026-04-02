@@ -1,0 +1,15 @@
+[package]
+name = "alidesk_viewer"
+version.workspace = true
+edition = "2024"
+description = "The page of AliDesk: one remote desktop, filling it"
+
+[dependencies]
+eframe = "0.37.0"
+remote_protocol = { workspace = true } # what the page and the session of the desktop say to each other
+
+# Browser only (WASM): start eframe on the page's canvas, and show the notices of index.html
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "HtmlElement", "Location", "Window"] }
