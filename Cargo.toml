@@ -15,3 +15,15 @@ version = "0.1.0"
 [workspace.dependencies]
 # The code calls it by this name
 remote_protocol = { package = "alidesk_protocol", path = "protocol" }
+
+# What draws, and packs what was drawn, takes three times as long without this. The tests have a session draw big screens
+# as it plays, and with others of them running it took all of two processors for a quarter of a minute: longer than they
+# wait for a picture, and nothing like what people have, which is built as a release
+[profile.dev.package.alidesk_session]
+opt-level = 1
+
+[profile.dev.package.alidesk_protocol]
+opt-level = 1
+
+[profile.dev.package.lz4_flex]
+opt-level = 1
