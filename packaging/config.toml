@@ -1,0 +1,46 @@
+# The settings of AliDesk. Each one is here as it is by itself, commented out: to change one, take the "# " away from
+# its line and write another value. The ones that end in "for example" have no value by themselves.
+#
+# They are read as the service starts, so after a change:
+#
+#   sudo systemctl restart alidesk
+#
+# That ends the logins and no desktop: each person logs in again, and finds theirs as it was. With a mistake here the
+# service does not start, and this says which it is: journalctl -u alidesk
+
+# The address of this machine that it listens on. By itself, every one that the machine has
+# address = "192.0.2.7"  # for example
+
+# Its port. (The firewall of Rocky and RHEL knows 7900 by the name of alidesk: another is to be opened by its number)
+# port = 7900
+
+# The certificate, and its key: two files in PEM, with their whole path. Either both or neither. By itself AliDesk makes
+# one, in /var/lib/alidesk, which no browser knows. Yours are read as the service starts, so it is to be restarted
+# each time they are renewed
+# certificate = "/etc/ssl/desktops.pem"  # for example
+# key = "/etc/ssl/private/desktops.key"  # for example
+
+# How AliDesk is reached from outside, if that is not by the name of the machine and its port, with nothing after it.
+# The links that `alidesk link` gives have it
+# url = "https://desktops.example.com"  # for example
+
+# Only the members of this group may log in. By itself, everybody who has a password in this machine or asks for a link,
+# but root, who never may
+# group = "desktops"  # for example
+
+# Which desktops are offered, and in which order: "gnome", "xfce" or both. By itself, the ones that are installed, GNOME
+# first. Where there is one alone nothing is asked
+# desktops = ["xfce", "gnome"]  # for example
+
+# The graphics card that the desktops are drawn with: "auto", "none", or its device, as "/dev/dri/renderD128"
+# gpu = "auto"
+
+# What makes the video that what moves is sent as: "auto", "nvenc" (NVIDIA), "vaapi" (Intel and AMD), "cpu", or "none".
+# With "none" all of the picture is sent with nothing lost, which takes more of the network
+# video = "auto"
+
+# Whether the desktops have sound, and the microphone of whoever is at the browser
+# sound = true
+
+# Whether the desktops have the webcam of whoever is at the browser. It takes v4l2loopback in this machine
+# camera = true

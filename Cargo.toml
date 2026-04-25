@@ -2,6 +2,7 @@
 [workspace]
 members = [
     "protocol",
+    "service",
     "session",
     "viewer",
 ]
