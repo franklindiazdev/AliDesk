@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AliDesk</title>
+    <link rel="icon" href="data:," />
+    <style>{{style}}</style>
+</head>
+<body>
+    <main>
+        <h1>AliDesk</h1>
+        <p id="said" class="said" role="alert">{{said}}</p>
+        <form method="post" action="/login">
+            <label for="user">User</label>
+            <input id="user" name="user" value="{{user}}" autocomplete="username" autocapitalize="none"
+                spellcheck="false" aria-describedby="said" required{{at_user}} />
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="current-password"
+                aria-describedby="said" required{{at_password}} />
+            {{choice}}
+            <button>Log in</button>
+        </form>
+        <p class="detail">Your user and password on this machine.</p>
+    </main>
+</body>
+</html>

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AliDesk</title>
+    <link rel="icon" href="data:," />
+    <style>{{style}}</style>
+</head>
+<body>
+    <main>
+        <h1>AliDesk</h1>
+        <p>Open the desktop of {{user}} on {{machine}}</p>
+        <p id="said" class="said" role="alert">{{said}}</p>
+        <!-- It goes to this same address. The link is spent by this and not by coming here, as programs that look at
+             what is written in a message follow the links in it -->
+        <form method="post">
+            {{choice}}
+            <button autofocus aria-describedby="said">Open</button>
+        </form>
+    </main>
+</body>
+</html>
