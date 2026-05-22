@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<!-- What the Firefox of the desktop has open in its check (check.mjs). As it is clicked, it plays a tone, and meanwhile
+     records and looks at the webcam. Its text and its picture are to be copied, and what is pasted in it is told, as all
+     the rest, to who serves it (firefox.py). It says that it is ready in its title -->
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Not ready</title>
+    <style>body { margin: 0; height: 100vh; display: grid; place-content: center; }</style>
+</head>
+<body>
+    <p id="text"></p>
+    <img id="picture" />
+    <script>
+        const RATE = 48000;
+        // The hertz of the tone and how many seconds it lasts, and how many the rest does
+        const [hertz, plays, records] = location.hash.slice(1).split(",").map(Number);
+        const tells = (what, body) => fetch(what, { method: "POST", body });
+
+        // What the microphone hears, as samples of 16 bits
+        const RECORDS = `registerProcessor("records", class extends AudioWorkletProcessor {
+            process([[samples]]) {
+                if (samples) this.port.postMessage(Int16Array.from(samples, (sample) => sample * 32767));
+                return true;
+            }
+        })`;
+
+        async function all_at_once() {
+            // (with nothing cleaned: what is done for a voice takes a steady tone for noise)
+            const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: raw, video: true });
+            const context = new AudioContext({ sampleRate: RATE });
+            await context.audioWorklet.addModule(URL.createObjectURL(new Blob([RECORDS], { type: "text/javascript" })));
+            const [recorder, heard] = [new AudioWorkletNode(context, "records", { numberOfOutputs: 0 }), []];
+            recorder.port.onmessage = ({ data }) => heard.push(data);
+            context.createMediaStreamSource(stream).connect(recorder);
+
+            const tone = new OscillatorNode(context, { frequency: hertz });
+            tone.connect(new GainNode(context, { gain: 0.4 })).connect(context.destination);
+            tone.start();
+            tone.stop(context.currentTime + plays);
+
+            // Five pictures a second, small and in gray, as the check has them of other apps
+            const video = Object.assign(document.createElement("video"), { srcObject: stream, muted: true });
+            await video.play();
+            const [width, height, seen] = [64, 36, []];
+            const canvas = Object.assign(document.createElement("canvas"), { width, height });
+            const small = canvas.getContext("2d", { willReadFrequently: true });
+            const looks = setInterval(() => {
+                small.drawImage(video, 0, 0, width, height);
+                const { data } = small.getImageData(0, 0, width, height);
+                seen.push(Uint8Array.from({ length: width * height }, (_, at) => data[4 * at + 1]));
+            }, 200);
+            await new Promise((done) => setTimeout(done, 1000 * records));
+            clearInterval(looks);
+            stream.getTracks().forEach((track) => track.stop());
+            await context.close();
+            await tells("heard", new Blob(heard));
+            await tells("seen", new Blob(seen));
+        }
+
+        const failed = (error) => tells("failed", `${error}`);
+        addEventListener("click", () => all_at_once().catch(failed), { once: true });
+        addEventListener("paste", ({ clipboardData }) => {
+            const picture = Array.from(clipboardData.files).find(({ type }) => type === "image/png");
+            tells("pasted", picture ?? clipboardData.getData("text/plain")).catch(failed);
+        });
+
+        async function ready() {
+            text.textContent = await (await fetch("text")).text();
+            picture.src = "picture.png";
+            await picture.decode();
+            document.title = "Ready";
+        }
+        ready().catch(failed);
+    </script>
+</body>
+</html>
