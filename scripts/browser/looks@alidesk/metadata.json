@@ -1,0 +1,6 @@
+{
+    "uuid": "looks@alidesk",
+    "name": "What the checks of AliDesk look at",
+    "description": "Tells the programs of its user which windows there are and where, for scripts/check_browser.sh. Only in its virtual machine",
+    "shell-version": ["50"]
+}
