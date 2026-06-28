@@ -1,0 +1,28 @@
+# An Ubuntu (22.04, 24.04 or 26.04) for scripts/check_systems.sh to try in it what was built once for all of them. Of
+# libraries it has what AliDesk's package will ask for and no more, in `package`, where the programs are started: one
+# that is missing in that list is seen there. `tests` has besides what the tests start
+#
+#   docker build --build-arg IMAGE=ubuntu:22.04 --target package -f scripts/systems/Dockerfile.ubuntu scripts/systems
+ARG IMAGE
+FROM ${IMAGE} AS package
+ENV DEBIAN_FRONTEND=noninteractive
+# (xwayland brings what AliDesk's own takes too, and xkbcomp with the keyboards it reads)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libva2 libva-drm2 libdrm2 libpam0g libstdc++6 \
+        xwayland \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM package AS tests
+# The sound of 22.04 is PulseAudio's, and there is a PipeWire beside it, which is only for screens
+RUN . /etc/os-release && apt-get update && apt-get install -y --no-install-recommends \
+        alsa-utils pipewire wireplumber \
+        $([ "$VERSION_ID" = 22.04 ] && echo pulseaudio pulseaudio-utils || echo pipewire-pulse pipewire-alsa) \
+    && rm -rf /var/lib/apt/lists/*
+# Where X servers leave their sockets, which a system makes as it starts and a container does not: of several that start
+# at once and have to make it, one may be left without its socket
+RUN install -d -m 1777 /tmp/.X11-unix
+# The tests are run by somebody with a name, who has the number of who builds this. Ubuntu's image may come with one
+ARG UID=1000
+RUN userdel --remove ubuntu 2>/dev/null; useradd --uid "$UID" --create-home --shell /bin/bash tester
+USER tester
+WORKDIR /home/tester

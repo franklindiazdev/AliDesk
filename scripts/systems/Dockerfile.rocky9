@@ -1,0 +1,22 @@
+# Rocky 9 for scripts/check_systems.sh to try in it what was built once for all the systems, in two steps as
+# Dockerfile.ubuntu says
+#
+#   docker build --build-arg IMAGE=rockylinux/rockylinux:9 --target package -f scripts/systems/Dockerfile.rocky9 \
+#       scripts/systems
+ARG IMAGE
+FROM ${IMAGE} AS package
+# (xkbcomp with the keyboards it reads come with the X server)
+RUN dnf -q -y install --setopt=install_weak_deps=False \
+        libxkbcommon mesa-libgbm mesa-libEGL libglvnd-gles mesa-dri-drivers libva libdrm pam libstdc++ \
+        xorg-x11-server-Xwayland \
+    && dnf clean all
+
+FROM package AS tests
+RUN dnf -q -y install --setopt=install_weak_deps=False \
+        alsa-utils pipewire pipewire-utils wireplumber pipewire-pulseaudio pipewire-alsa setxkbmap \
+    && dnf clean all
+RUN install -d -m 1777 /tmp/.X11-unix
+ARG UID=1000
+RUN useradd --uid "$UID" --create-home --shell /bin/bash tester
+USER tester
+WORKDIR /home/tester
