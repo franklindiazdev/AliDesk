@@ -1,0 +1,7 @@
+# The webcam of each desktop is only of its user, who is who AliDesk makes it of. By the rules of the system any webcam
+# is also of the group `video` and of whoever sits at the machine's own screen, each time that is another person. So it
+# is of root alone as it is made, and at a seat where nobody ever sits: to take the tag away is not enough, as systemd
+# (259) at times goes by it all the same. (This is between 70-uaccess.rules, which puts the tag, and 73-seat-late.rules,
+# which looks at it.) No rule that comes later changes whose it is, as one that whoever has the machine wrote to give
+# every webcam to a group: that is what := is for
+SUBSYSTEM=="video4linux", ATTR{name}=="AliDesk camera", GROUP:="root", MODE:="0600", TAG-="uaccess", ENV{ID_SEAT}="seat-alidesk"

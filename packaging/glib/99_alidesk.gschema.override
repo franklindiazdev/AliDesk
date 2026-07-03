@@ -1,0 +1,11 @@
+# What GNOME is unless its user chooses otherwise, in a desktop of AliDesk alone (the ones with AliDesk in their
+# XDG_CURRENT_DESKTOP): at the machine's own screen it goes on as it was.
+# A point of the desktop is one of the page. The X server says that its screen is a small one, whatever its size, and
+# GNOME would draw all of it three times as big.
+# And nobody at one desktop is no reason to suspend the machine, which others use
+[org.gnome.desktop.interface:AliDesk]
+scaling-factor=1
+
+[org.gnome.settings-daemon.plugins.power:AliDesk]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'

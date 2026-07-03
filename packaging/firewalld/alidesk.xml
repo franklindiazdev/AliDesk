@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the firewall of Rocky and RHEL (firewalld) calls the port of AliDesk by. It is closed there until the
+     administrator opens it, by this name -->
+<service>
+  <short>AliDesk</short>
+  <description>The desktop of this machine in a browser, by https. Enable it for people to reach it from other machines.</description>
+  <port protocol="tcp" port="7900"/>
+</service>
