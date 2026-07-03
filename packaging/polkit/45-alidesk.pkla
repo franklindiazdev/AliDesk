@@ -1,0 +1,10 @@
+# What 45-alidesk.rules says, for the polkit of Ubuntu 22.04 (0.105), which reads no rules in JavaScript. It goes in
+# /var/lib/polkit-1/localauthority/10-vendor.d
+#
+# (`ResultAny`, as a session at no seat of the machine is for that one neither active nor inactive. So it also lets who
+# has no session, as what `cron` runs, and those of who is not at their desktop, which the rules do not. It is only the
+# colours of the screens)
+[AliDesk]
+Identity=unix-user:*
+Action=org.freedesktop.color-manager.create-device;org.freedesktop.color-manager.create-profile;org.freedesktop.color-manager.delete-device;org.freedesktop.color-manager.delete-profile;org.freedesktop.color-manager.modify-device;org.freedesktop.color-manager.modify-profile
+ResultAny=yes

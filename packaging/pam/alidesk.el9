@@ -1,0 +1,27 @@
+#%PAM-1.0
+# What `alidesk` says, for Rocky and RHEL 9: who may log in to AliDesk, and what their session has. What is `common-*`
+# in Ubuntu is here `password-auth`, which is for who comes from elsewhere, as by SSH, and `postlogin`: authselect writes
+# both, as the administrator set them up
+auth       requisite    pam_nologin.so
+auth       required     pam_shells.so
+auth       substack     password-auth
+-auth      optional     pam_gnome_keyring.so
+auth       include      postlogin
+account    required     pam_shells.so
+account    required     pam_nologin.so
+account    include      password-auth
+# With SELinux each session starts in the context of its user, and without these two it would in that of the service.
+# (Who is confined can't have theirs here, and the service lets them have no other: packaging/selinux/alidesk.te)
+# `close` goes before all the rest, as they are undone in this same order, and `open` after what is of the service
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+# (if it can't be done nothing more is: with `required` the rest goes on, and what those start is in the wrong context,
+# and stays)
+session    requisite    pam_selinux.so open
+session    required     pam_namespace.so
+session    optional     pam_keyinit.so force revoke
+session    required     pam_env.so readenv=1
+session    required     pam_env.so readenv=1 envfile=/etc/locale.conf user_readenv=0
+session    include      password-auth
+-session   optional     pam_gnome_keyring.so auto_start
+session    include      postlogin

@@ -1,0 +1,13 @@
+// The desktops tell the system, as they start, of the screen they have and its colours. It allows that by itself only
+// to who is at the machine's own screen, and asks the others for root's password: here it is allowed to them too
+polkit.addRule(function(action, subject) {
+    var allowed = [
+        "org.freedesktop.color-manager.create-device",
+        "org.freedesktop.color-manager.create-profile",
+        "org.freedesktop.color-manager.delete-device",
+        "org.freedesktop.color-manager.delete-profile",
+        "org.freedesktop.color-manager.modify-device",
+        "org.freedesktop.color-manager.modify-profile"
+    ];
+    if (subject.active && allowed.indexOf(action.id) >= 0) return polkit.Result.YES;
+});

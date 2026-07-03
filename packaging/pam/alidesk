@@ -1,0 +1,17 @@
+# Who may log in to AliDesk, and what their session has: the same as at the machine's own login screen. Who has a shell
+# that is not in /etc/shells (nologin) may not, nor anybody while there is a /etc/nologin. The keyring is opened with
+# the password, and stays closed for who came in with a link
+auth     requisite  pam_nologin.so
+auth     required   pam_shells.so
+@include common-auth
+auth     optional   pam_gnome_keyring.so
+account  required   pam_shells.so
+account  required   pam_nologin.so
+@include common-account
+session  required   pam_loginuid.so
+session  optional   pam_keyinit.so force revoke
+session  required   pam_limits.so
+session  required   pam_env.so readenv=1
+session  required   pam_env.so readenv=1 envfile=/etc/default/locale user_readenv=0
+@include common-session
+session  optional   pam_gnome_keyring.so auto_start

@@ -1,0 +1,29 @@
+# The service of AliDesk: https, the login, and the way of each person to their desktop. The desktops are not in it but
+# in the session of their user, so they go on when it is stopped, restarted or updated
+[Unit]
+Description=AliDesk, the desktops of this machine in a browser
+After=network.target dbus.service systemd-logind.service
+# However many times it ends, it is started again: with a clock that is behind, as some are until the network is there,
+# it does not start on purpose
+StartLimitIntervalSec=0
+
+[Service]
+# It says itself when it has started, which is once it listens: so with a mistake in its settings `systemctl restart` fails
+Type=notify
+ExecStart=/usr/bin/alidesk serve
+Restart=on-failure
+RestartSec=2
+# /run/alidesk, where it is written which desktops run, stays when the service ends, as they do
+RuntimeDirectory=alidesk
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# /var/lib/alidesk, with the certificate made here
+StateDirectory=alidesk
+StateDirectoryMode=0700
+# One process that takes too much memory does not end the rest
+OOMPolicy=continue
+# Not closed in with NoNewPrivileges=, ProtectHome=, PrivateTmp= and the like, on purpose: the desktops are started from
+# here and would have the same, and sudo would not work in them. Nor with a LimitNOFILE= of its own, for the same
+
+[Install]
+WantedBy=multi-user.target
