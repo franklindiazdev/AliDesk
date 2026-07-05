@@ -1,0 +1,7 @@
+#!/bin/sh
+# If it is another version that comes, all goes on until postinst starts the service again
+set -e
+
+case $1 in
+    remove) /usr/lib/alidesk/end_desktops.sh ;;
+esac

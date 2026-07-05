@@ -1,0 +1,14 @@
+AliDesk is not free software, and is given out under a licence of its own.
+
+License: Proprietary
+
+What is in this package and is not AliDesk's is under the licences of who made it, and all of them are in
+/usr/share/doc/alidesk/licences, with the notices that go with them:
+
+  ffmpeg    libavcodec and libavutil, of FFmpeg, under the GNU Lesser General Public License, version 2.1 or later
+            (which is also in /usr/share/common-licenses/LGPL-2.1), and the OpenH264 of Cisco Systems, which they use.
+            They may be replaced in /usr/lib/alidesk with others, built from the same source or from a changed one, and
+            nothing forbids the reverse engineering that it takes to debug them there. That source is given out beside
+            this package, in alidesk-VERSION-sources.tar.xz
+  xwayland  Xwayland, of X.Org and freedesktop.org
+  rust      the crates that are in the programs and in the page, and the standard library of Rust

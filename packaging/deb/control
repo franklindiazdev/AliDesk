@@ -1,0 +1,34 @@
+Package: alidesk
+Version: VERSION
+Architecture: amd64
+Maintainer: Franklin Diaz <4116353+franklindiazdev@users.noreply.github.com>
+Section: net
+Priority: optional
+# One package for Ubuntu 22.04, 24.04 and 26.04. What AliDesk is linked with, and what it opens as it runs
+Depends: libc6 (>= 2.34), libstdc++6, libpam0g, libxkbcommon0, libgbm1, libegl1, libgles2, libgl1-mesa-dri, libva2,
+ libva-drm2, libdrm2,
+# The X server of the desktops, with the keyboards it reads. (Where that one is too old there is one here, which takes
+# the libraries that it brings)
+ xwayland, x11-xkb-utils, xkb-data,
+# The session of each user
+ dbus-user-session, libpam-systemd,
+# Their sound, which is PipeWire's, or PulseAudio's in 22.04: its PipeWire (0.3) is not for sound
+ pipewire-bin (>= 1.0) | pulseaudio, pipewire-pulse (>= 1.0) | pulseaudio, wireplumber (>= 0.4.17) | pulseaudio,
+ pulseaudio-utils,
+# The webcams
+ udev, kmod
+# (The module of the webcams is never to be asked for without a version: the kernels of 22.04 and 24.04 say that they
+# provide it, with none, and theirs is too old. alidesk-v4l2loopback-dkms provides it for them)
+Recommends: v4l2loopback-dkms (>= 0.13), va-driver-all, pipewire-alsa, gnome-keyring, libpam-gnome-keyring,
+ xdg-desktop-portal, xdg-desktop-portal-gtk
+Suggests: xfce4, xubuntu-wallpapers
+Description: desktops of this machine, used from a browser
+ AliDesk gives each user of this machine their whole desktop in a browser, with
+ nothing to install there: its picture, at the size of the tab, the mouse and
+ the keyboard, the sound and the microphone, the clipboard and the webcam. It
+ asks for the name and the password that the user has in this machine, at an
+ https address of its own, in the port 7900. The desktop goes on when the
+ browser is closed, and is the same one at the next login.
+ .
+ It brings no desktop: it opens the XFCE or the GNOME that is installed in the
+ machine.

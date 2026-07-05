@@ -1,0 +1,27 @@
+#!/bin/sh
+# Starts the service, now and each time the machine starts, unless its administrator has said otherwise. If AliDesk was
+# there already it is started again, with what is new: the desktops go on, as they are not in it. (GLib reads what there
+# is for GNOME by itself)
+set -e
+
+case $1 in
+    configure | abort-upgrade | abort-remove | abort-deconfigure)
+        if [ -S /run/udev/control ]; then udevadm control --reload || true; fi
+
+        # (it is true too of what was never there)
+        if deb-systemd-helper --quiet was-enabled alidesk.service; then
+            deb-systemd-helper enable alidesk.service >/dev/null || true
+        else
+            deb-systemd-helper update-state alidesk.service >/dev/null || true
+        fi
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            if [ -n "$2" ]; then what=restart; else what=start; fi
+            # A package that ends with an error keeps every other one of the machine from being installed: what is wrong
+            # may be only a setting
+            deb-systemd-invoke "$what" alidesk.service ||
+                echo "AliDesk is installed, but its service does not start: see journalctl -u alidesk" >&2
+        fi
+        ;;
+esac

@@ -1,0 +1,12 @@
+#!/bin/sh
+# As it is purged, what AliDesk wrote goes too: its certificate, and which desktops there were. (dpkg takes away the
+# settings itself, but not what else somebody put beside them)
+set -e
+
+case $1 in
+    remove) if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi ;;
+    purge)
+        deb-systemd-helper purge alidesk.service >/dev/null || true
+        rm -rf /etc/alidesk /var/lib/alidesk /run/alidesk
+        ;;
+esac
