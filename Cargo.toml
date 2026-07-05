@@ -9,7 +9,7 @@ members = [
 # Edition 2024's resolver: a workspace with no package at its root has to say which one
 resolver = "3"
 
-# The version of AliDesk, which all of it has
+# The version of AliDesk, which all of it has, and its packages too (scripts/build/packages.sh)
 [workspace.package]
 version = "0.1.0"
 

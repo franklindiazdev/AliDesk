@@ -1,0 +1,23 @@
+policy_module(alidesk, 1.0.0)
+# AliDesk's module for SELinux, as Rocky and RHEL 9 have it. The service asks PAM who may log in, as those of SSH and of
+# the login screen do, and starts the session of each user in the context of that user. What the system gives to a
+# service it does not know may start nothing in the context of a user: without this no desktop opens. So this one has
+# a domain of its own, which may.
+#
+# That is all it is for. It is held to nothing else, as it was not without this (unconfined_domain): what the service
+# keeps itself from is for its code to say. Nor are the desktops, which have the context that their users have anywhere.
+#
+# Users that are confined (`semanage login`), as none is unless somebody makes them so, can't log in: which context
+# they have here would have to be said in files of other packages, and without that they would get one that is not
+# confined, where they are let have it. So it is the service that lets none of them in (service/src/opener.rs)
+
+type alidesk_t;
+type alidesk_exec_t;
+init_daemon_domain(alidesk_t, alidesk_exec_t)
+
+auth_login_pgm_domain(alidesk_t)
+unconfined_domain(alidesk_t)
+unconfined_shell_domtrans(alidesk_t)
+
+# modprobe, for the webcams
+modutils_domtrans_kmod(alidesk_t)

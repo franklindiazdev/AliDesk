@@ -1,0 +1,4 @@
+/usr/bin/alidesk	--	gen_context(system_u:object_r:alidesk_exec_t,s0)
+# (by their folder they would be libraries, and the session of a user can't begin with one)
+/usr/lib/alidesk/alidesk-session	--	gen_context(system_u:object_r:bin_t,s0)
+/usr/lib/alidesk/Xwayland	--	gen_context(system_u:object_r:bin_t,s0)
