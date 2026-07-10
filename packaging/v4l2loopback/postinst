@@ -1,0 +1,24 @@
+#!/bin/sh
+# Has dkms build the module for each kernel there is whose headers are installed, and not only for the one that runs and
+# the newest. It does by itself for the ones that are installed later. It is to be built again also if what was to come
+# in the place of this package did not (abort-...), as prerm had taken it away for that
+set -e
+
+case $1 in
+    configure | abort-upgrade | abort-remove | abort-deconfigure)
+        # This package is not installed if it can't be built for the one that runs, or for the newest. Where the one that
+        # runs is not of this system, as while an image is made, that is only the newest, by the last argument; and if
+        # dkms can't tell which that is, it is every one there is
+        /usr/lib/dkms/common.postinst v4l2loopback VERSION /usr/share/alidesk-v4l2loopback-dkms '' yes
+
+        # Any other, as an old one that nobody has taken away, goes without it if it has to
+        for kernel in /lib/modules/*; do
+            kernel=${kernel##*/}
+            if [ -e /etc/dkms/no-autoinstall ] || [ ! -d "/lib/modules/$kernel/build/include" ]; then continue; fi
+            case $(dkms status -m v4l2loopback -v VERSION -k "$kernel") in *installed*) continue ;; esac
+            echo "Building for $kernel too"
+            dkms install -m v4l2loopback -v VERSION -k "$kernel" >/dev/null ||
+                echo "v4l2loopback VERSION could not be built for $kernel: AliDesk has no webcams while that one runs"
+        done
+        ;;
+esac

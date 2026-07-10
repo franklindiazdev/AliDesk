@@ -1,0 +1,22 @@
+Package: alidesk-v4l2loopback-dkms
+Version: 0.15.3-1
+Architecture: all
+Maintainer: Franklin Diaz <4116353+franklindiazdev@users.noreply.github.com>
+Section: kernel
+Priority: optional
+Depends: dkms (>= 2.8.7)
+Provides: v4l2loopback-dkms (= 0.15.3-1)
+# With the package of that name, whatever its version. With no version said it would also be with the kernels of Ubuntu,
+# which say that they provide it, and installing this one would remove them
+Conflicts: v4l2loopback-dkms (>= 0)
+Replaces: v4l2loopback-dkms (>= 0)
+Homepage: https://github.com/v4l2loopback/v4l2loopback
+Description: v4l2loopback 0.15.3, for the webcams of AliDesk (DKMS)
+ AliDesk gives each desktop a webcam of its own, which it makes as the desktop
+ opens. The v4l2loopback of Ubuntu 22.04 and of 24.04 (0.12.7) can only have the
+ webcams it was loaded with. This is the one of Ubuntu 26.04, for them. Once it
+ is installed it is used in place of the one that comes with their kernels.
+ .
+ It is the source of a module of Linux, which dkms builds for each kernel whose
+ headers are installed. It is not part of AliDesk, which works without it, with
+ no webcam. It is under the GNU General Public License, version 2 or later.
