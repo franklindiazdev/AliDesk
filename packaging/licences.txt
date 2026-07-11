@@ -1,0 +1,31 @@
+; What is in AliDesk's packages and is not AliDesk's may be under these licences and no other, for AliDesk to be able to
+; be closed source. With something else in them scripts/build.sh ends with an error that says what it is. A licence is
+; only to be added here once somebody has read it.
+
+; What is inside of the programs and of the page: each licence by its name in https://spdx.org/licenses, with words that
+; are in its text and not in those of the others. What is offered under several is taken under the first of these that
+; comes with its text
+[inside]
+MIT = Permission is hereby granted, free of charge, to any person obtaining a copy
+Apache-2.0 = Apache License Version 2.0, January 2004
+BSD-2-Clause = Redistributions in binary form must reproduce the above copyright notice
+BSD-3-Clause = used to endorse or promote products derived from this software
+ISC = Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee
+Zlib = Altered source versions must be plainly marked as such
+Unicode-3.0 = UNICODE LICENSE V3
+OFL-1.1 = SIL OPEN FONT LICENSE Version 1.1
+Ubuntu-font-1.0 = UBUNTU FONT LICENCE Version 1.0
+WTFPL = DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+
+; What is beside them in a file of its own: its name in /usr/lib/alidesk, its licence, and what goes with it in the folder
+; of the licences of a package: its text, those of what was built into it, and what else its licence asks for
+[beside]
+libavcodec.so.63 = LGPL-2.1-or-later
+    ffmpeg/ffmpeg.txt ffmpeg/notice.txt ffmpeg/nv-codec-headers.txt
+    ffmpeg/sources.txt ffmpeg/ffmpeg_openh264.patch ffmpeg/ffmpeg.sh ffmpeg/source_of.sh ffmpeg/Dockerfile
+libavutil.so.61 = LGPL-2.1-or-later
+    ffmpeg/ffmpeg.txt ffmpeg/notice.txt
+libopenh264.so.8 = BSD-2-Clause
+    ffmpeg/openh264.txt
+Xwayland = MIT
+    xwayland/xwayland.txt xwayland/wayland.txt xwayland/wayland-protocols.txt xwayland/libdrm.txt xwayland/xtrans.txt

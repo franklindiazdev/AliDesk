@@ -1,0 +1,34 @@
+# The notices of others that some crates have only inside of their code, as what is under them is to be given with them:
+# scripts/build/crates.py puts them with the texts of the licences. Each line has the crate, the file, which lines of it,
+# the beginning of what `sed -n FIRST,LASTp FILE | sha256sum` says, and whose it is. The build ends with an error at one
+# that is not there as it is said here, as may be so once the crate is another version.
+#
+# Found by looking for "copyright", "permission is hereby", "redistribution" and the like in the code of every crate that
+# is in AliDesk. The ones that are left out are of tests, or say no more than a text that is there does
+axum             src/extract/ws.rs                        750-770    640af8c930be  tungstenite's
+cursor-icon      src/lib.rs                               34-102     0f68576945d7  the W3C's
+harfrust         src/hb/unicode_emoji_table.rs            2-19       345f9cc54d92  Unicode's
+image            src/codecs/jpeg/transform.rs             1-52       c47b94ade8e0  the Independent JPEG Group's
+image            src/lib.rs                               293-298    9e20dad8a51c  Guillaume Gomez's
+libm             src/math/cbrt.rs                         1-5        f117f16ae37d  Alexei Sibidanov's, of CORE-MATH
+libm             src/math/cos.rs                          1-10       78faf2571fe4  Sun's, of 1993
+libm             src/math/exp2f.rs                        1-25       d9d31636bf6d  David Schultz's, of FreeBSD
+libm             src/math/k_tanf.rs                       1-10       97ab5732059a  Sun's, of 2004
+libm             src/math/pow.rs                          1-10       603e6e967376  Sun's, of 2004
+minimal-lexical  src/libm.rs                              10-23      6082fa0a02b0  Sun's, of 1993
+minimal-lexical  src/libm.rs                              529-538    603e6e967376  Sun's, of 2004
+opusic-sys       opus/celt/x86/celt_lpc_sse4_1.c          1-26       f1b6a15e44cc  Cisco's
+opusic-sys       opus/src/opus_projection_encoder.c       1-26       18501522920a  Google's
+read-fonts       data/glyphlist.txt                       1-34       cdb6b2a4e60d  Adobe's
+serde_json       src/lexical/mod.rs                       1-9        5822e59f8839  Alexander Huszagh's
+smithay          src/utils/user_data.rs                   222-228    3a013fd25b6d  Diggory Blake's
+uuid             src/rng.rs                               210-243    05a7a936ca59  the Rust project's, of getrandom
+winit            src/keyboard.rs                          3-70       3a02f6e77588  the W3C's
+x11rb            src/cursor/find_cursor.rs                3-8        47718fdcd511  libxcb-cursor's
+x11rb            src/cursor/parse_cursor.rs               3-5        46966ca213c1  libxcb-cursor's
+xkbcommon        src/xkb/keysyms.rs                       1-47       6bbf351a5d24  the Open Group's and Digital's, of X
+xkbcommon        src/xkb/keysyms.rs                       4536-4557  01bbe47b5e83  Oracle's, of X
+xkbcommon        src/xkb/keysyms.rs                       4558-4582  3d14a83f9696  the Open Group's, of X
+xkbcommon        src/xkb/keysyms.rs                       4653-4698  9f00580e48fc  the Open Group's and Digital's, of X
+xkbcommon        src/xkb/keysyms.rs                       4719-4774  d6812b3aab6a  the Open Group's and Digital's, of X
+xkeysym          src/lib.rs                               1206-1227  9d084d54eb32  Dan Nicholson's, of libxkbcommon
