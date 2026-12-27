@@ -481,9 +481,9 @@ built again with the version it says.
 
 ## FFmpeg, and the licences
 
-AliDesk may be closed source, and the FFmpeg of the systems is under the GPL. Ours, in `build/ffmpeg`, is under the
-LGPL and has only what is used: the encoders of H.264 (of NVIDIA, of Intel and AMD, and OpenH264 where there is no
-card) and its decoder.
+AliDesk's FFmpeg is one of its own, in `build/ffmpeg`, and not the one of the systems, which is under the GPL: ours is
+under the LGPL and has only what is used: the encoders of H.264 (of NVIDIA, of Intel and AMD, and OpenH264 where there
+is no card) and its decoder.
 
 - `build/ffmpeg/licences/`: the licences of FFmpeg, of OpenH264 and of NVIDIA's headers, and the notice that goes with
   them.
@@ -499,4 +499,17 @@ in `scripts/build/licences/`, in a file with the name of the crate.
 
 After building it again, `cargo clean -p ffmpeg-sys-next`: Cargo does not see that it changed.
 
-Part of the code came from another repository.
+Part of the code came from another repository, also written by Franklin Diaz, as all the rest of AliDesk: it is under
+the same copyright and the same licence.
+
+## Licence
+
+AliDesk is free software: it may be given out and changed under the terms of the
+[GNU Affero General Public License](LICENSE), version 3 or later, as the Free Software Foundation publishes it. Whoever
+gives it out, changed or not, is to give its source too, under the same licence. And whoever changes it and lets others
+use it through the network, as AliDesk is used, is to offer them the source of what they use. It comes with no warranty.
+
+Copyright (C) 2026 Franklin Diaz
+
+What is in its packages and is not AliDesk's goes under the licences of who made it: see
+[FFmpeg, and the licences](#ffmpeg-and-the-licences).

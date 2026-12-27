@@ -9,9 +9,11 @@ members = [
 # Edition 2024's resolver: a workspace with no package at its root has to say which one
 resolver = "3"
 
-# The version of AliDesk, which all of it has, and its packages too (scripts/build/packages.sh)
+# The version of AliDesk, which all of it has, and its packages too (scripts/build/packages.sh). And its licence, the
+# GNU Affero General Public License, version 3 or later, whose text is in LICENSE
 [workspace.package]
 version = "0.1.0"
+license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 # The code calls it by this name

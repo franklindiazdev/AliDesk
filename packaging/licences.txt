@@ -1,6 +1,6 @@
-; What is in AliDesk's packages and is not AliDesk's may be under these licences and no other, for AliDesk to be able to
-; be closed source. With something else in them scripts/build.sh ends with an error that says what it is. A licence is
-; only to be added here once somebody has read it.
+; What is in AliDesk's packages and is not AliDesk's may be under these licences and no other, which may all go with the
+; one of AliDesk: the GNU Affero General Public License, version 3 or later. With something else in them
+; scripts/build.sh ends with an error that says what it is. A licence is only to be added here once somebody has read it.
 
 ; What is inside of the programs and of the page: each licence by its name in https://spdx.org/licenses, with words that
 ; are in its text and not in those of the others. What is offered under several is taken under the first of these that

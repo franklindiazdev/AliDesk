@@ -15,7 +15,7 @@ LIST, ROOT = sys.argv[1:]
 BESIDE = 'usr/lib/alidesk'
 OURS = ['usr/bin/alidesk', f'{BESIDE}/alidesk-session']
 LICENCES = 'usr/share/doc/alidesk/licences'
-INSIDE_OURS = ['rust/crates.txt', 'rust/standard-library.html']
+INSIDE_OURS = ['alidesk.txt', 'rust/crates.txt', 'rust/standard-library.html']
 LGPL = 'LGPL version 2.1 or later'
 
 read = configparser.ConfigParser(delimiters='=', comment_prefixes=';', interpolation=None)

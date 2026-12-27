@@ -4,7 +4,7 @@ Name: alidesk
 Version: %{version_of_it}
 Release: 1%{?dist}
 Summary: Desktops of this machine, used from a browser
-License: Proprietary
+License: AGPL-3.0-or-later
 ExclusiveArch: x86_64
 
 # What rpmbuild does not find by itself. First what is only opened as it runs

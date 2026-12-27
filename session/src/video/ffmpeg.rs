@@ -562,7 +562,8 @@ mod tests {
         assert_eq!(*FREEING.0.lock().unwrap(), 0);
     }
 
-    // AliDesk may be closed source: it can only be linked with an FFmpeg under the LGPL
+    // The packages give out the FFmpeg it is linked with as one under the LGPL, with that licence and its source: it is
+    // to be so. (And one with what is nonfree could not be given out at all)
     #[test]
     fn the_ffmpeg_it_is_linked_with_is_lgpl() {
         let text = |text: *const std::ffi::c_char| unsafe { CStr::from_ptr(text) }.to_str().unwrap().to_owned();

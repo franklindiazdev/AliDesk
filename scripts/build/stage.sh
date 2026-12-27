@@ -77,6 +77,7 @@ done < <(find packaging -type f | sort)
 # What all of it is given under, with where the exact source of what is not AliDesk's is, and all that builds the FFmpeg,
 # as its licence asks
 licences=usr/share/doc/alidesk/licences
+put 644 LICENSE "$licences/alidesk.txt"
 for of in ffmpeg xwayland; do
     for file in build/$of/licences/* build/$of/sources.txt; do put 644 "$file" "$licences/$of/${file##*/}"; done
 done

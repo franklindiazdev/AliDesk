@@ -1,6 +1,7 @@
 [package]
 name = "alidesk_session"
 version.workspace = true
+license.workspace = true
 edition = "2024"
 description = "A Wayland compositor without a screen that runs a desktop and sends it to the AliDesk viewer"
 
