@@ -499,8 +499,7 @@ in `scripts/build/licences/`, in a file with the name of the crate.
 
 After building it again, `cargo clean -p ffmpeg-sys-next`: Cargo does not see that it changed.
 
-Part of the code came from another repository, also written by Franklin Diaz, as all the rest of AliDesk: it is under
-the same copyright and the same licence.
+Part of the code came from another repository, also written by Franklin Diaz, as all the rest of AliDesk, it is under the same copyright and the same licence.
 
 ## Licence
 
