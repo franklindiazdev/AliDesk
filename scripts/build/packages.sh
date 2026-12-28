@@ -8,6 +8,7 @@
 #
 #   SOURCE_DATE_EPOCH=SECONDS   when all that is in them says that it was made. With the same tree and the same time the
 #                               packages are the same, byte by byte
+#   ONLY=deb                    without the .rpm
 set -euo pipefail
 
 out=$(realpath -- "$1")
@@ -64,17 +65,19 @@ at_one_time "$root"
 dpkg-deb --root-owner-group -Zxz --threads-max=1 --build "$root" "$out/alidesk_$version-1_amd64.deb" >/dev/null
 
 # The .rpm. The X server of Rocky does
-root=$work/rpm
-cp -a -- build/tree "$root"
-puts_in_place "$root" pam/el9 etc/pam.d/alidesk
-rm -r -- "$root"/usr/share/alidesk/{pam,polkit} "$root/usr/lib/alidesk/Xwayland" \
-    "$root/usr/share/doc/alidesk/licences/xwayland"
-has_only "$root" selinux viewer
-may_be_given_out "$root"
-at_one_time "$root"
-rpmbuild -bb --quiet --define "_topdir $work/rpmbuild" --define "_rpmdir $out" \
-    --define '_rpmfilename %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm' \
-    --define "tree $root" --define "version_of_it $version" packaging/rpm/alidesk.spec
+if [[ ${ONLY:-} != deb ]]; then
+    root=$work/rpm
+    cp -a -- build/tree "$root"
+    puts_in_place "$root" pam/el9 etc/pam.d/alidesk
+    rm -r -- "$root"/usr/share/alidesk/{pam,polkit} "$root/usr/lib/alidesk/Xwayland" \
+        "$root/usr/share/doc/alidesk/licences/xwayland"
+    has_only "$root" selinux viewer
+    may_be_given_out "$root"
+    at_one_time "$root"
+    rpmbuild -bb --quiet --define "_topdir $work/rpmbuild" --define "_rpmdir $out" \
+        --define '_rpmfilename %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm' \
+        --define "tree $root" --define "version_of_it $version" packaging/rpm/alidesk.spec
+fi
 
 # The sources, as they were downloaded, with all that it takes to build that FFmpeg
 sources=alidesk-$version-sources
@@ -106,4 +109,5 @@ tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE
 
 cp -- build/alidesk-v4l2loopback-dkms_*_all.deb "$out/"
 chmod 644 "$out"/*
-(cd -- "$out" && sha256sum -- *.deb *.rpm *.tar.xz >SHA256SUMS)
+# (there may be no .rpm)
+(shopt -s nullglob && cd -- "$out" && sha256sum -- *.deb *.rpm *.tar.xz >SHA256SUMS)

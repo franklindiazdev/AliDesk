@@ -450,6 +450,7 @@ it is older. What `cargo build` makes on a newer one is to try AliDesk there, an
 
 ```sh
 scripts/build.sh           # all that a package has, in build/tree, where each file is as it would be from /
+ONLY=deb scripts/build.sh  # the same, without the .rpm in build/packages
 scripts/check_systems.sh   # and tries it, with the tests of the programs, in a container of each system
 ```
 

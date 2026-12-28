@@ -15,6 +15,7 @@
 #              (scripts/build/packages.sh)
 #
 #   JOBS=4 scripts/build.sh     with that many processors, and not with all there are
+#   ONLY=deb scripts/build.sh   without the .rpm: build/packages has all the rest, and one that was there before is gone
 #
 # What a part takes of the others is built before it, if it is not there or is not the one that would be built now. The
 # sources of FFmpeg and of the X server stay in build/sources as they were downloaded. What Cargo keeps for the next
@@ -41,6 +42,8 @@ asked=("$@")
 for part in "${asked[@]}"; do
     [[ " ${all[*]} " == *" $part "* ]] || stop "\"$part\" is not a part of AliDesk: ${all[*]}"
 done
+# (here, and not only once all is built)
+[[ ${ONLY:-deb} == deb ]] || stop "ONLY=$ONLY is not known: it is ONLY=deb, or nothing for the .deb and the .rpm"
 declare -A takes=([programs]=ffmpeg [tests]="ffmpeg xwayland" [tree]="ffmpeg xwayland programs page"
     [packages]="ffmpeg xwayland programs page tree")
 for part in "${asked[@]}"; do asked+=(${takes[$part]:-}); done
@@ -77,7 +80,7 @@ in_image() {
     docker run --rm --init --name "$container" --cpus "$JOBS" --user "$(id -u):$(id -g)" -v "$here:$inside" \
         -w "$inside${PWD#"$here"}" -e TINI_KILL_PROCESS_GROUP=1 -e HOME=/tmp -e JOBS -e CARGO_BUILD_JOBS="$JOBS" \
         -e CARGO_HOME="$inside/build/cargo" -e CARGO_TARGET_DIR="$inside/build/target" \
-        -e SOURCES="$inside/build/sources" -e SOURCE_DATE_EPOCH "$image" "$@"
+        -e SOURCES="$inside/build/sources" -e SOURCE_DATE_EPOCH -e ONLY "$image" "$@"
 }
 
 # What there is in those files and what they are called, all of it in one sum. What follows them is as for `find`
