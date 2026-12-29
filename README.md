@@ -449,15 +449,19 @@ It is built in a container of the oldest one, Rocky 9, as what is built against 
 it is older. What `cargo build` makes on a newer one is to try AliDesk there, and not to give out:
 
 ```sh
-scripts/build.sh           # all that a package has, in build/tree, where each file is as it would be from /
-ONLY=deb scripts/build.sh  # the same, without the .rpm in build/packages
-scripts/check_systems.sh   # and tries it, with the tests of the programs, in a container of each system
+scripts/build.sh             # all that a package has, in build/tree, where each file is as it would be from /
+ONLY=deb scripts/build.sh    # the same, without the .rpm in build/packages
+scripts/check_systems.sh     # and tries it, with the tests of the programs, in a container of each system
+ARCH=arm64 scripts/build.sh  # on an Intel or AMD machine, the packages for ARM ones, in build/aarch64/packages
 ```
 
-It is built for the kind of machine that builds it, and nothing here builds on one for the other: with an Intel or AMD
-processor the packages are `amd64` (`x86_64`, as an .rpm calls it), and with a 64-bit ARM one they are `arm64`
-(`aarch64`). So the package for an ARM machine is made on one, with the same commands, and Docker. The virtual machines
-of `scripts/vm/` are `x86_64` alone, so what takes one of them is not tried on ARM.
+It is built for the kind of machine that builds it: with an Intel or AMD processor the packages are `amd64` (`x86_64`,
+as an .rpm calls it), and with a 64-bit ARM one they are `arm64` (`aarch64`), with the same commands. `ARCH=arm64` builds
+them for ARM on an Intel or AMD machine, which is the only way here to build on one kind for the other: in the same
+container, with a compiler for those machines and the libraries of their Rocky 9 (the end of `scripts/build/Dockerfile`).
+All of it is then in `build/aarch64`, and what is in `build` for the machine itself stays. Nothing of what is built that
+way is run here: neither its tests, which are to be run on an ARM machine that builds it, nor `scripts/check_systems.sh`.
+The virtual machines of `scripts/vm/` are `x86_64` alone, so what takes one of them is not tried on ARM.
 
 `scripts/build.sh` says at its beginning what its parts are and where it leaves each: `scripts/build.sh programs` builds
 only the programs, and what they take of the others if that is not there or would be another one now. `JOBS=4` has it

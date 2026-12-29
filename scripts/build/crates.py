@@ -161,11 +161,12 @@ def taken_under(named, licence, found):
              f"{os.path.join(KEPT, named.split()[0])}.txt")
 
 
-# The programs are for the system of the Rust that builds them (x86_64-unknown-linux-gnu, or aarch64-), which has some
-# crates that the other has not
-host = re.search('^host: (.+)$', subprocess.run(['rustc', '-vV'], check=True, text=True, stdout=subprocess.PIPE).stdout,
-                 re.M)[1]
-crates = shipped(host, ['alidesk_session', 'alidesk_service'])
+# The programs are for the system that Cargo is told to build for, as it is in the image that builds for another kind of
+# machine, or for the one of the Rust that builds them (x86_64-unknown-linux-gnu, or aarch64-). Each has some crates
+# that the other has not
+system = os.environ.get('CARGO_BUILD_TARGET') or re.search(
+    '^host: (.+)$', subprocess.run(['rustc', '-vV'], check=True, text=True, stdout=subprocess.PIPE).stdout, re.M)[1]
+crates = shipped(system, ['alidesk_session', 'alidesk_service'])
 crates.update(shipped('wasm32-unknown-unknown', ['alidesk_viewer']))
 crates = sorted(crates.values(), key=lambda crate: (crate['name'], crate['version']))
 

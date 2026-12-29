@@ -2,9 +2,9 @@
 # Makes the packages of AliDesk of what there is in build/tree: the .deb of Ubuntu 22.04, 24.04 and 26.04 and the .rpm of
 # Rocky and RHEL 9. Beside them go the sources of its FFmpeg, which whoever gives a package to somebody is to give too,
 # as its licence asks, and the package with the module of the webcams, which build.sh has made already. It ends with an
-# error if something in them can't be given out. They are for the kind of machine they were built on, which is that of
-# the image: amd64 or arm64 for the .deb, x86_64 or aarch64 for the .rpm. scripts/build.sh runs this in its image, from
-# the folder of AliDesk:
+# error if something in them can't be given out. They are for the kind of machine that all was built for, which is that
+# of the image, or the one it builds for if it is another (FOR says which: see the end of the Dockerfile): amd64 or arm64
+# for the .deb, x86_64 or aarch64 for the .rpm. scripts/build.sh runs this in its image, from the folder of AliDesk:
 #
 #   packages.sh OUT
 #
@@ -21,9 +21,15 @@ stop() { echo "$1" >&2; exit 1; }
 
 version=$(sed -n '/^\[workspace\.package\]$/,/^$/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
 [[ $version =~ ^[0-9]+(\.[0-9]+)+$ ]] || stop "\"$version\" is not a version that both a .deb and an .rpm may have"
-# What a .deb calls the kind of machine this is, and so the one that all in build/tree was built for
-architecture=$(dpkg --print-architecture)
-[[ $architecture == amd64 || $architecture == arm64 ]] || stop "There is no package of AliDesk for $architecture"
+# The kind of machine that all in the tree was built for, which is in a folder of build named after it if it is not
+# this one, and what a .deb calls it
+machine=${FOR:-$(uname -m)}
+built=build${FOR:+/$FOR}
+case $machine in
+    x86_64) architecture=amd64 ;;
+    aarch64) architecture=arm64 ;;
+    *) stop "There is no package of AliDesk for $machine" ;;
+esac
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -41,12 +47,11 @@ has_only() {
     left=$(cd -- "$folder/usr/share/alidesk" && echo *)
     [[ $left == "$*" ]] || stop "usr/share/alidesk is to have $*, and has $left"
 }
-# (the libva that they were built with is not one of the system's here: see the Dockerfile)
-may_be_given_out() { LD_LIBRARY_PATH=/opt/libva/lib python3 -I scripts/build/beside.py packaging/licences.txt "$1"; }
+may_be_given_out() { python3 -I scripts/build/beside.py packaging/licences.txt "$1"; }
 
 # The .deb
 root=$work/deb
-cp -a -- build/tree "$root"
+cp -a -- "$built/tree" "$root"
 puts_in_place "$root" pam/debian etc/pam.d/alidesk
 puts_in_place "$root" polkit/45-alidesk.pkla var/lib/polkit-1/localauthority/10-vendor.d/45-alidesk.pkla
 rm -r -- "$root"/usr/share/alidesk/{pam,polkit,selinux} "$root/usr/lib/firewalld"
@@ -75,16 +80,17 @@ dpkg-deb --root-owner-group -Zxz --threads-max=1 --build "$root" "$out/alidesk_$
 # The .rpm. The X server of Rocky does
 if [[ ${ONLY:-} != deb ]]; then
     root=$work/rpm
-    cp -a -- build/tree "$root"
+    cp -a -- "$built/tree" "$root"
     puts_in_place "$root" pam/el9 etc/pam.d/alidesk
     rm -r -- "$root"/usr/share/alidesk/{pam,polkit} "$root/usr/lib/alidesk/Xwayland" \
         "$root/usr/share/doc/alidesk/licences/xwayland"
     has_only "$root" selinux viewer
     may_be_given_out "$root"
     at_one_time "$root"
-    rpmbuild -bb --quiet --define "_topdir $work/rpmbuild" --define "_rpmdir $out" \
+    # (told what it is for only if that is another kind of machine, and it says so then, to nobody)
+    rpmbuild -bb --quiet ${FOR:+--target "$FOR"} --define "_topdir $work/rpmbuild" --define "_rpmdir $out" \
         --define '_rpmfilename %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm' \
-        --define "tree $root" --define "version_of_it $version" packaging/rpm/alidesk.spec
+        --define "tree $root" --define "version_of_it $version" packaging/rpm/alidesk.spec >/dev/null
 fi
 
 # The sources, as they were downloaded, with all that it takes to build that FFmpeg
@@ -95,18 +101,21 @@ while read -r _ url sum; do
     file=$(find build/sources -type f -exec sha256sum {} + | sed -n "s/^$sum  //p" | head -1)
     [[ -n $file ]] || stop "What was downloaded from $url is not in build/sources"
     cp -- "$file" "$work/$sources/"
-done <build/ffmpeg/sources.txt
-cp -- build/ffmpeg/ffmpeg_openh264.patch scripts/build/{ffmpeg.sh,source_of.sh,Dockerfile} "$work/$sources/"
+done <"$built/ffmpeg/sources.txt"
+cp -- "$built/ffmpeg/ffmpeg_openh264.patch" scripts/build/{ffmpeg.sh,source_of.sh,Dockerfile} "$work/$sources/"
 cat >"$work/$sources/README" <<README
 The sources of the libraries libavcodec, libavutil and libopenh264 that AliDesk $version has in /usr/lib/alidesk: FFmpeg,
 OpenH264 and the headers of NVIDIA that FFmpeg is built with, each as it was downloaded, and ffmpeg_openh264.patch, the
 one change that is made to FFmpeg. ffmpeg.sh builds them, in the system that Dockerfile says. In this folder, with
 Docker, this leaves them in out/lib:
 
-  docker build --tag alidesk-ffmpeg .
+  docker build --tag alidesk-ffmpeg ${FOR:+--target for-$FOR }.
   docker run --rm --user "\$(id -u):\$(id -g)" --volume "\$PWD:/here" --env SOURCES=/here alidesk-ffmpeg \\
       bash /here/ffmpeg.sh /here/out /here/ffmpeg_openh264.patch
-
+${FOR:+
+The ones of this AliDesk were built on a $(uname -m) machine for $FOR ones, which is what --target for-$FOR is
+for: on a machine of that kind it is left out.
+}
 FFmpeg is under the GNU Lesser General Public License, version 2.1 or later. You may put others of the same names in
 /usr/lib/alidesk, built from these sources or from changed ones: AliDesk uses the ones that are there.
 README

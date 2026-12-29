@@ -11,18 +11,21 @@ out=$1
 # Whatever who runs this has set, nobody but root is to write in what is installed
 umask 022
 put() { install -D -m "$1" -- "$2" "$out/$3"; }
+# In the image that builds for another kind of machine than this (FOR says which: see the end of the Dockerfile), what
+# was built is in a folder of build named after that kind, and the tools for it are named after it too
+built=build${FOR:+/$FOR} tools=${FOR:+$FOR-linux-gnu-}
 
 # The programs, with nothing that is only for who debugs them. As it is built the session looks for its FFmpeg in
 # build/ffmpeg: here it is beside it, as is the X server for where the system's is too old
-put 755 build/release/alidesk usr/bin/alidesk
-put 755 build/release/alidesk-session usr/lib/alidesk/alidesk-session
-strip "$out/usr/bin/alidesk" "$out/usr/lib/alidesk/alidesk-session"
+put 755 "$built/release/alidesk" usr/bin/alidesk
+put 755 "$built/release/alidesk-session" usr/lib/alidesk/alidesk-session
+"${tools}strip" "$out/usr/bin/alidesk" "$out/usr/lib/alidesk/alidesk-session"
 patchelf --set-rpath '$ORIGIN' "$out/usr/lib/alidesk/alidesk-session"
 for library in libavcodec.so.63 libavutil.so.61 libopenh264.so.8; do
-    put 644 "build/ffmpeg/lib/$library" "usr/lib/alidesk/$library"
-    strip --strip-unneeded "$out/usr/lib/alidesk/$library"
+    put 644 "$built/ffmpeg/lib/$library" "usr/lib/alidesk/$library"
+    "${tools}strip" --strip-unneeded "$out/usr/lib/alidesk/$library"
 done
-put 755 build/xwayland/Xwayland usr/lib/alidesk/Xwayland
+put 755 "$built/xwayland/Xwayland" usr/lib/alidesk/Xwayland
 
 mkdir -p "$out/usr/share/alidesk"
 cp -r -- viewer/dist "$out/usr/share/alidesk/viewer"
@@ -79,9 +82,11 @@ done < <(find packaging -type f | sort)
 licences=usr/share/doc/alidesk/licences
 put 644 LICENSE "$licences/alidesk.txt"
 for of in ffmpeg xwayland; do
-    for file in build/$of/licences/* build/$of/sources.txt; do put 644 "$file" "$licences/$of/${file##*/}"; done
+    for file in "$built/$of"/licences/* "$built/$of/sources.txt"; do
+        put 644 "$file" "$licences/$of/${file##*/}"
+    done
 done
-put 644 build/ffmpeg/ffmpeg_openh264.patch "$licences/ffmpeg/ffmpeg_openh264.patch"
+put 644 "$built/ffmpeg/ffmpeg_openh264.patch" "$licences/ffmpeg/ffmpeg_openh264.patch"
 for file in ffmpeg.sh source_of.sh Dockerfile; do put 644 "scripts/build/$file" "$licences/ffmpeg/$file"; done
 mkdir "$out/$licences/rust"
 put 644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$licences/rust/standard-library.html"

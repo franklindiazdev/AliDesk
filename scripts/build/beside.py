@@ -5,7 +5,6 @@
 #
 #   beside.py packaging/licences.txt FOLDER     FOLDER is as the / of who installs that package
 import configparser
-import ctypes
 import os
 import re
 import subprocess
@@ -59,12 +58,13 @@ for path in OURS:
     if path not in there:
         sys.exit(f"{path} is not in the package")
 
-# What FFmpeg says of itself, which is what it was built with
+# What FFmpeg says of itself, which is what it was built with. It is read in the file, where it is what the function
+# that says it (avcodec_license, avutil_license) answers with: a library for another kind of machine is not run here
 for name in listed:
     of = re.match(r'lib(av[a-z]+)\.so\.', name)
     if of and f'{BESIDE}/{name}' in there:
-        library = ctypes.CDLL(os.path.abspath(os.path.join(ROOT, BESIDE, name)))
-        says = getattr(library, f'{of[1]}_license')
-        says.restype = ctypes.c_char_p
-        if says().decode() != LGPL:
-            sys.exit(f"{name} says that it is under {says().decode()}, and not {LGPL}")
+        with open(os.path.join(ROOT, BESIDE, name), 'rb') as file:
+            says = re.findall(rb'lib%s license: ([^\0]*)\0' % of[1].encode(), file.read())
+        if says != [LGPL.encode()]:
+            sys.exit(f"{name} says that it is under {b' and '.join(says).decode(errors='replace') or 'nothing'}, and "
+                     f"not {LGPL}")

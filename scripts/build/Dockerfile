@@ -1,8 +1,9 @@
 # What AliDesk is built in, once for all its systems: Rocky Linux 9, the oldest of them, as what is built against a glibc
 # runs with that one (2.34 here) and with newer ones. scripts/build.sh makes this image and uses it. All that is
 # downloaded is either signed (the packages of Rocky, and those of EPEL) or the file it is said to be here. It is of the
-# machine it is made on, x86_64 or aarch64 (`uname -m`), and what is built in it is for that one
-FROM rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
+# machine it is made on, x86_64 or aarch64 (`uname -m`), and what is built in it is for that one: but for what is at the
+# end, which is only made if it is asked for, to build on a x86_64 machine for aarch64 ones
+FROM rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4 AS native
 
 # The first line of them is for all, the second for FFmpeg and what the programs take, and the rest for Xwayland. crb has
 # many of the headers, and meson; epel has patchelf
@@ -25,6 +26,9 @@ RUN cd /tmp && source_of libva https://github.com/intel/libva/archive/refs/tags/
         f21152a2170edda9d1c4dd463d52eaf62b553e83e553c0a946654523cca86d5e \
     && meson setup libva/out libva --prefix=/opt/libva --libdir=lib -Dwith_x11=no -Dwith_glx=no -Dwith_wayland=no \
     && ninja -C libva/out install && rm -rf libva
+# (A linker that looks at all that a library takes, as it links a program with that FFmpeg, is to find this libva too.
+# The one that Rust uses for aarch64 is of those, and is told here where it is; for x86_64 it has its own, which is not)
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-rpath-link,/opt/libva/lib"
 
 # The Rust that AliDesk is written for, whatever the one of Rocky is by then: each of its parts, by its sum, as rustup
 # would take from the same place both a part and the sum that it is to have
@@ -76,3 +80,69 @@ RUN dnf -q -y install --setopt=install_weak_deps=False selinux-policy-devel && d
 
 # What packs what was built: the .deb of Ubuntu, with the dpkg of EPEL, and the .rpm of this system
 RUN dnf -q -y install --setopt=install_weak_deps=False dpkg rpm-build systemd-rpm-macros && dnf clean all
+
+
+# What the image has besides, if it is this one that is asked for (`docker build --target for-aarch64`, as
+# scripts/build.sh does with ARCH=arm64), to build on a x86_64 machine for aarch64 ones. All of the above stays, for what
+# is run as the rest is built, and for the page. Nothing that is built for them is run here
+FROM native AS for-aarch64
+
+# Clang, which builds for any kind of machine (the gcc that EPEL has for that one is for kernels alone), and the linker
+# and the other tools of binutils for it, which are named aarch64-linux-gnu-*. And what is built against, in the folder
+# that linker looks in: the libraries of the Rocky of those machines, the same ones as above, with its glibc and what
+# its gcc gives to every program. They are only put there: what their packages would run is for that kind of machine
+ARG ROOT=/usr/aarch64-linux-gnu/sys-root
+RUN dnf -q -y install --setopt=install_weak_deps=False clang binutils-aarch64-linux-gnu \
+    && dnf -q -y --forcearch aarch64 --installroot $ROOT --releasever 9 --setopt=tsflags=noscripts \
+        --setopt=install_weak_deps=False install \
+        glibc-devel gcc libstdc++-devel libdrm-devel libxkbcommon-devel pam-devel \
+        expat-devel libffi-devel wayland-protocols-devel xorg-x11-proto-devel \
+        xorg-x11-xtrans-devel libX11-devel libXau-devel libXfont2-devel libxcvt-devel libxkbfile-devel \
+        libxshmfence-devel pixman-devel libepoxy-devel mesa-libgbm-devel mesa-libEGL-devel mesa-libGL-devel \
+        openssl-devel \
+    && rm -rf $ROOT/var/cache/dnf && dnf clean all
+
+# Under names of that kind too: the compiler, told what it builds for and where all of that is (and with -B, to take
+# that linker whatever the name it is given for those machines), and a pkg-config that looks in that folder alone,
+# besides where it is told to. What it finds there says to be in /usr, which is the one of that folder; what was built
+# here is where it says. (The pkg-config of Rocky is not told of that folder: at times it puts it before what it says,
+# and at times it does not.) And what tells Meson of them all: `--cross-file aarch64`
+RUN cd /usr/local/bin \
+    && for is in clang clang++; do \
+        printf '#!/bin/sh\nexec %s --target=aarch64-linux-gnu --sysroot=%s -B/usr/aarch64-linux-gnu/bin "$@"\n' \
+            $is $ROOT >aarch64-linux-gnu-$is || exit 1; done \
+    && printf '%s\n' '#!/bin/sh' "export PKG_CONFIG_LIBDIR=$ROOT/usr/lib64/pkgconfig:$ROOT/usr/share/pkgconfig" \
+        'said=$(pkg-config "$@") || exit' \
+        "printf '%s\\n' \"\$said\" | sed 's|-\\([IL]\\)/usr/|-\\1$ROOT/usr/|g'" >aarch64-linux-gnu-pkg-config \
+    && chmod 755 aarch64-linux-gnu-clang aarch64-linux-gnu-clang++ aarch64-linux-gnu-pkg-config \
+    && mkdir -p /usr/local/share/meson/cross \
+    && printf '%s\n' '[binaries]' "c = 'aarch64-linux-gnu-clang'" "cpp = 'aarch64-linux-gnu-clang++'" \
+        "ar = 'aarch64-linux-gnu-ar'" "strip = 'aarch64-linux-gnu-strip'" \
+        "pkgconfig = 'aarch64-linux-gnu-pkg-config'" '[host_machine]' "system = 'linux'" "cpu_family = 'aarch64'" \
+        "cpu = 'aarch64'" "endian = 'little'" >/usr/local/share/meson/cross/aarch64
+
+# The libva of above, built for those machines, in the place of the one for this: no program for this one takes it here
+RUN cd /tmp && source_of libva https://github.com/intel/libva/archive/refs/tags/2.14.0.tar.gz \
+        f21152a2170edda9d1c4dd463d52eaf62b553e83e553c0a946654523cca86d5e \
+    && meson setup libva/out libva --cross-file aarch64 --prefix=/opt/libva --libdir=lib -Dwith_x11=no -Dwith_glx=no \
+        -Dwith_wayland=no \
+    && ninja -C libva/out install && rm -rf libva
+
+# The library of Rust for those machines, which is all its compiler lacks to build for them. Cargo does so here unless
+# it is told another kind, with the compiler and the tools above, which are also the ones of the crates that build C.
+# FOR is what tells the scripts that are run in this image what it builds for
+RUN cd /tmp && source_of its-library \
+        https://static.rust-lang.org/dist/2026-04-16/rust-std-1.95.0-aarch64-unknown-linux-gnu.tar.xz \
+        3a21b271b1ff973b94d69b25e7a39992f9fbcae1ab6d9475844a23e6ad3908ac \
+    && its-library/install.sh --prefix=/opt/rust --disable-ldconfig && rm -rf its-library
+ENV FOR=aarch64 \
+    CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-clang \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-clang \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-clang++ \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+    PKG_CONFIG_aarch64_unknown_linux_gnu=aarch64-linux-gnu-pkg-config \
+    BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu=--sysroot=$ROOT
+
+# (the image, if that one was not asked for, is the one of this kind of machine)
+FROM native

@@ -15,6 +15,19 @@ jobs=${JOBS:-$(nproc)}
 mkdir -p "$out/licences" /tmp/build && cd /tmp/build
 # Where it is built to be, whatever OUT is, as it is written in the libraries
 built=/tmp/build/out
+# In the image that builds for another kind of machine than this (FOR says which: see the end of the Dockerfile), with
+# its compiler and its tools, which are named after that kind. The notice says so too
+tools=${FOR:+$FOR-linux-gnu-}
+to_openh264=() to_ffmpeg=() with='' for_another=''
+if [[ -n ${FOR:-} ]]; then
+    to_openh264=(ARCH="$FOR" CC="${tools}clang" CXX="${tools}clang++" AR="${tools}ar")
+    to_ffmpeg=(--enable-cross-compile --target-os=linux --arch="$FOR" --cross-prefix="$tools" --cc="${tools}clang")
+    with="--target for-$FOR "
+    for_another="
+These were built on a $(uname -m) machine for $FOR ones, which is what --target for-$FOR is for: on a machine
+of that kind it is left out.
+"
+fi
 
 {
     source_of ffmpeg https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz \
@@ -51,10 +64,10 @@ one change made to it is ${change##*/}. FFmpeg is built here with nothing of wha
 What builds them is ffmpeg.sh, with source_of.sh, in the system that Dockerfile says. In a copy of this folder, and with
 Docker, this leaves them in out/lib:
 
-  docker build --tag alidesk-ffmpeg .
+  docker build --tag alidesk-ffmpeg $with.
   docker run --rm --user "\$(id -u):\$(id -g)" --volume "\$PWD:/here" alidesk-ffmpeg \\
       bash /here/ffmpeg.sh /here/out /here/${change##*/}
-
+$for_another
 They use libopenh264 (https://www.openh264.org), of Cisco Systems, under the licence in openh264.txt, and were built with
 headers of NVIDIA's, under the one in nv-codec-headers.txt.
 NOTICE
@@ -62,8 +75,10 @@ NOTICE
 # Only headers, needed to build and not after
 make -s -C nv-codec-headers install PREFIX=/tmp/build/headers >/dev/null
 
-make -s -C openh264 -j"$jobs" PREFIX="$built" libraries >openh264.log 2>&1 || { tail -20 openh264.log >&2; exit 1; }
-make -s -C openh264 PREFIX="$built" install-shared >>openh264.log 2>&1 || { tail -20 openh264.log >&2; exit 1; }
+make -s -C openh264 -j"$jobs" PREFIX="$built" "${to_openh264[@]}" libraries >openh264.log 2>&1 ||
+    { tail -20 openh264.log >&2; exit 1; }
+make -s -C openh264 PREFIX="$built" "${to_openh264[@]}" install-shared >>openh264.log 2>&1 ||
+    { tail -20 openh264.log >&2; exit 1; }
 
 cd ffmpeg
 # (/opt/libva has the libva of the oldest system: see the Dockerfile)
@@ -72,7 +87,7 @@ export PKG_CONFIG_PATH=/tmp/build/headers/lib/pkgconfig:$built/lib/pkgconfig:/op
     --disable-everything --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale \
     --disable-swresample --disable-network --enable-encoder=h264_nvenc,h264_vaapi,libopenh264 --enable-decoder=h264 \
     --enable-ffnvcodec --enable-nvenc --enable-vaapi --enable-libdrm --enable-libopenh264 \
-    --extra-ldflags=-Wl,--enable-new-dtags >../configure.log 2>&1 ||
+    --extra-ldflags=-Wl,--enable-new-dtags "${to_ffmpeg[@]}" >../configure.log 2>&1 ||
     { tail -5 ../configure.log >&2; tail -20 ffbuild/config.log >&2; exit 1; }
 grep '^License:' ../configure.log
 grep -qx 'License: LGPL version 2.1 or later' ../configure.log || { echo "this FFmpeg would not be LGPL" >&2; exit 1; }
@@ -87,5 +102,5 @@ make -s install >/dev/null
 rm -r "$built/lib/pkgconfig"
 cp -a -- "$built/include" "$built/lib" "$out/"
 # (not `grep -q`, which leaves as it finds it, and objdump would fail with nobody to hear the rest)
-objdump -p "$out/lib/libavcodec.so" | grep 'RUNPATH *\$ORIGIN$' >/dev/null ||
+"${tools}objdump" -p "$out/lib/libavcodec.so" | grep 'RUNPATH *\$ORIGIN$' >/dev/null ||
     { echo "libavcodec would not find the others" >&2; exit 1; }

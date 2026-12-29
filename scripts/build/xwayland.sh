@@ -46,7 +46,19 @@ quiet() {
     shift
     "$@" >>"$log" 2>&1 || { tail -40 "$log" >&2; exit 1; }
 }
-library=(--prefix=/tmp/build/own --libdir=lib -Ddefault_library=static -Dbuildtype=release -Dtests=false)
+# In the image that builds for another kind of machine than this (FOR says which: see the end of the Dockerfile), Meson
+# is told of the compiler and the tools for it, which are named after that kind. What is run as the rest is built, and
+# Wayland wants to be its own, is then one built first for this machine: wayland-scanner
+machine=${FOR:-$(uname -m)} tools=${FOR:+$FOR-linux-gnu-}
+for_another=()
+if [[ -n ${FOR:-} ]]; then
+    quiet wayland meson setup wayland/here wayland --prefix=/tmp/build/here --libdir=lib -Dbuildtype=release \
+        -Dlibraries=false -Dtests=false -Ddocumentation=false -Ddtd_validation=false
+    quiet wayland ninja -j"$jobs" -C wayland/here install
+    for_another=(--cross-file "$FOR" -Dbuild.pkg_config_path=/tmp/build/here/lib/pkgconfig)
+fi
+library=(--prefix=/tmp/build/own --libdir=lib -Ddefault_library=static -Dbuildtype=release -Dtests=false
+    "${for_another[@]}")
 quiet wayland meson setup wayland/out wayland "${library[@]}" -Ddocumentation=false -Ddtd_validation=false
 quiet wayland ninja -j"$jobs" -C wayland/out install
 quiet libdrm meson setup libdrm/out libdrm "${library[@]}" -Dman-pages=disabled -Dvalgrind=disabled \
@@ -56,8 +68,8 @@ quiet libdrm ninja -j"$jobs" -C libdrm/out install
 export PKG_CONFIG_PATH=/tmp/build/own/lib/pkgconfig
 # OpenGL with no card is drawn by the drivers of Mesa, which it looks for by their path: that of Ubuntu, which has the
 # kind of machine in it (x86_64-linux-gnu, aarch64-linux-gnu), and that of Rocky
-sed "s|^dridriverdir=.*|dridriverdir=/usr/lib/$(uname -m)-linux-gnu/dri:/usr/lib64/dri|" \
-    "$(pkg-config --variable=pcfiledir dri)/dri.pc" >"$PKG_CONFIG_PATH/dri.pc"
+sed "s|^dridriverdir=.*|dridriverdir=/usr/lib/$machine-linux-gnu/dri:/usr/lib64/dri|" \
+    "$("${tools}pkg-config" --variable=pcfiledir dri)/dri.pc" >"$PKG_CONFIG_PATH/dri.pc"
 # With OpenGL (glamor, for a card, and GLX) and what shares buffers (DRI3). Without: a frame for its window, as here it
 # has none (libdecor); moving what is outside of X (libei); and whatever listens on the network or is of a display
 # manager. xkbcomp and its files are the ones of the system, which are in the same place in all of them
@@ -67,16 +79,16 @@ quiet xwayland meson setup xwayland/out xwayland --prefix=/usr/lib/alidesk --bin
     -Dxdmcp=false -Dxdm-auth-1=false -Dsystemd_notify=false -Dxselinux=false -Dlibunwind=false -Ddtrace=false \
     -Ddocs=false -Ddevel-docs=false -Dsha1=libcrypto -Ddefault_font_path=built-ins \
     -Dserverconfigdir=/usr/lib/alidesk -Dxkb_dir=/usr/share/X11/xkb -Dxkb_bin_dir=/usr/bin -Dxkb_output_dir=/tmp \
-    '-Dc_link_args=-Wl,--exclude-libs,ALL -Wl,--as-needed -Wl,-z,now'
+    '-Dc_link_args=-Wl,--exclude-libs,ALL -Wl,--as-needed -Wl,-z,now' "${for_another[@]}"
 quiet xwayland ninja -j"$jobs" -C xwayland/out
-strip -o "$out/Xwayland" xwayland/out/hw/xwayland/Xwayland
+"${tools}strip" -o "$out/Xwayland" xwayland/out/hw/xwayland/Xwayland
 
 # What is shipped is that one file: neither of the two is to be asked for to the system, nor seen from outside
-if objdump -p "$out/Xwayland" | grep -E 'NEEDED +lib(wayland|drm)'; then
+if "${tools}objdump" -p "$out/Xwayland" | grep -E 'NEEDED +lib(wayland|drm)'; then
     echo "Xwayland has not its own of these" >&2
     exit 1
 fi
-if objdump -T "$out/Xwayland" | grep -wE 'wl_display_connect_to_fd|drmSyncobjEventfd'; then
+if "${tools}objdump" -T "$out/Xwayland" | grep -wE 'wl_display_connect_to_fd|drmSyncobjEventfd'; then
     echo "What is inside of Xwayland is seen from outside" >&2
     exit 1
 fi
