@@ -1,10 +1,11 @@
 Package: alidesk
 Version: VERSION
-Architecture: amd64
+Architecture: ARCHITECTURE
 Maintainer: Franklin Diaz <4116353+franklindiazdev@users.noreply.github.com>
 Section: net
 Priority: optional
-# One package for Ubuntu 22.04, 24.04 and 26.04. What AliDesk is linked with, and what it opens as it runs
+# One package for Ubuntu 22.04, 24.04 and 26.04, of the architecture it was built on (amd64 or arm64), which
+# scripts/build/packages.sh says, as it does the version. What AliDesk is linked with, and what it opens as it runs
 Depends: libc6 (>= 2.34), libstdc++6, libpam0g, libxkbcommon0, libgbm1, libegl1, libgles2, libgl1-mesa-dri, libva2,
  libva-drm2, libdrm2,
 # The X server of the desktops, with the keyboards it reads. (Where that one is too old there is one here, which takes

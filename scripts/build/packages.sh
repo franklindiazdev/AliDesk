@@ -2,7 +2,9 @@
 # Makes the packages of AliDesk of what there is in build/tree: the .deb of Ubuntu 22.04, 24.04 and 26.04 and the .rpm of
 # Rocky and RHEL 9. Beside them go the sources of its FFmpeg, which whoever gives a package to somebody is to give too,
 # as its licence asks, and the package with the module of the webcams, which build.sh has made already. It ends with an
-# error if something in them can't be given out. scripts/build.sh runs this in its image, from the folder of AliDesk:
+# error if something in them can't be given out. They are for the kind of machine they were built on, which is that of
+# the image: amd64 or arm64 for the .deb, x86_64 or aarch64 for the .rpm. scripts/build.sh runs this in its image, from
+# the folder of AliDesk:
 #
 #   packages.sh OUT
 #
@@ -19,6 +21,9 @@ stop() { echo "$1" >&2; exit 1; }
 
 version=$(sed -n '/^\[workspace\.package\]$/,/^$/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
 [[ $version =~ ^[0-9]+(\.[0-9]+)+$ ]] || stop "\"$version\" is not a version that both a .deb and an .rpm may have"
+# What a .deb calls the kind of machine this is, and so the one that all in build/tree was built for
+architecture=$(dpkg --print-architecture)
+[[ $architecture == amd64 || $architecture == arm64 ]] || stop "There is no package of AliDesk for $architecture"
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -57,12 +62,15 @@ size=$(find "$root" -path "$root/DEBIAN" -prune -o -type f -printf '%s\n' |
 # (there a comment is an error, and what a package depends on is to be in one line)
 awk '/^#/ { next } /^Description:/ { as_it_is = 1 } !as_it_is && /^ / { field = field $0; next }
     { if (field != "") print field; field = $0 } END { print field }' packaging/deb/control |
-    sed "s/^Version: .*/&\nInstalled-Size: $size/; s/VERSION/$version-1/" >"$root/DEBIAN/control"
+    sed "s/^Version: .*/&\nInstalled-Size: $size/; s/VERSION/$version-1/; s/ARCHITECTURE/$architecture/" \
+        >"$root/DEBIAN/control"
+grep -qx "Architecture: $architecture" "$root/DEBIAN/control" || stop "packaging/deb/control is to say ARCHITECTURE"
 # (dpkg keeps the sums of what is in conffiles by itself)
 (cd -- "$root" && find usr var -type f -print0 | sort -z | xargs -0 md5sum) >"$root/DEBIAN/md5sums"
 at_one_time "$root"
 # (cut in another way, as it may be with more than one thread, it would be another file)
-dpkg-deb --root-owner-group -Zxz --threads-max=1 --build "$root" "$out/alidesk_$version-1_amd64.deb" >/dev/null
+dpkg-deb --root-owner-group -Zxz --threads-max=1 --build "$root" "$out/alidesk_$version-1_$architecture.deb" \
+    >/dev/null
 
 # The .rpm. The X server of Rocky does
 if [[ ${ONLY:-} != deb ]]; then

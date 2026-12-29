@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds AliDesk as it is given out, once for all its systems (Ubuntu 22.04, 24.04 and 26.04, and Rocky or RHEL 9): in a
 # container of the oldest of them, with nothing to install here but Docker (scripts/build/Dockerfile, an image that is
-# made the first time):
+# made the first time). It is built for the kind of machine that builds it, x86_64 (amd64, as a .deb calls it) or aarch64
+# (arm64): nothing here builds on one for the other:
 #
 #   scripts/build.sh [ffmpeg|xwayland|programs|page|tests|tree|packages]...     all but the tests, if none is said
 #
@@ -51,6 +52,10 @@ is_asked() { [[ " ${asked[*]} " == *" $1 "* ]]; }
 
 command -v docker >/dev/null || stop "Docker is needed: AliDesk is built in a container"
 docker info >/dev/null 2>&1 || stop "Docker does not answer: it is not running, or $(id -un) may not use it"
+# The kind of machine this is, which its containers are of too, and so what is built in them
+machine=$(uname -m)
+[[ $machine == x86_64 || $machine == aarch64 ]] ||
+    stop "AliDesk is built on x86_64 and on aarch64 (arm64), and this machine is $machine"
 
 take_build
 mkdir -p build/sources
@@ -60,9 +65,10 @@ trap 'docker rm -f "$container" >/dev/null 2>&1 || true; [[ -z $made ]] || rm -r
 # How long something took, since `$2`
 took() { printf '  %-40s %4d s\n' "$1" $((SECONDS - $2)); }
 
-# The image. One that is made in another way is another one, with a name of its own: other folders may be at theirs
+# The image. One that is made in another way, or on another kind of machine, is another one, with a name of its own:
+# other folders may be at theirs
 recipe=$(cat -- scripts/build/{Dockerfile,source_of.sh} | sha256sum)
-image=alidesk-build:el9-${recipe::12}
+image=alidesk-build:el9-$machine-${recipe::12}
 if ! docker image inspect "$image" >/dev/null 2>&1; then
     start=$SECONDS
     echo "Making the image AliDesk is built in, which takes some minutes..."
@@ -95,12 +101,13 @@ is_there() {
 }
 
 # Leaves in build/$1 what scripts/build/$1.sh builds, which is told where and `$2`..., the other files it takes. What
-# there was is only replaced if all went well, and it is not built if it would be the same: `anew` says whether it was
+# there was is only replaced if all went well, and it is not built if it would be the same: `anew` says whether it was.
+# (One that came with this folder from another kind of machine is not the same)
 anew=''
 builds() {
     local name=$1 start=$SECONDS recipe
     shift
-    recipe=$(cat -- scripts/build/{Dockerfile,source_of.sh,"$name.sh"} "$@" | sha256sum)
+    recipe=$({ echo "$machine"; cat -- scripts/build/{Dockerfile,source_of.sh,"$name.sh"} "$@"; } | sha256sum)
     if is_there "$name" "$recipe"; then
         echo "build/$name is there already"
         anew=''
@@ -130,7 +137,7 @@ if is_asked xwayland; then builds xwayland; fi
 
 # From here on nothing is downloaded but the crates of Cargo.lock, which has their sums, the first time
 if is_asked programs || is_asked page || is_asked tests || is_asked tree; then
-    in_image cargo fetch --quiet --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown
+    in_image cargo fetch --quiet --locked --target "$machine-unknown-linux-gnu" --target wasm32-unknown-unknown
 fi
 
 # Cargo does not see that FFmpeg changed, so it is written beside what it keeps which one that was built with

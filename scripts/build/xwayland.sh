@@ -54,8 +54,9 @@ quiet libdrm meson setup libdrm/out libdrm "${library[@]}" -Dman-pages=disabled 
 quiet libdrm ninja -j"$jobs" -C libdrm/out install
 
 export PKG_CONFIG_PATH=/tmp/build/own/lib/pkgconfig
-# OpenGL with no card is drawn by the drivers of Mesa, which it looks for by their path: that of Ubuntu and that of Rocky
-sed 's|^dridriverdir=.*|dridriverdir=/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri|' \
+# OpenGL with no card is drawn by the drivers of Mesa, which it looks for by their path: that of Ubuntu, which has the
+# kind of machine in it (x86_64-linux-gnu, aarch64-linux-gnu), and that of Rocky
+sed "s|^dridriverdir=.*|dridriverdir=/usr/lib/$(uname -m)-linux-gnu/dri:/usr/lib64/dri|" \
     "$(pkg-config --variable=pcfiledir dri)/dri.pc" >"$PKG_CONFIG_PATH/dri.pc"
 # With OpenGL (glamor, for a card, and GLX) and what shares buffers (DRI3). Without: a frame for its window, as here it
 # has none (libdecor); moving what is outside of X (libei); and whatever listens on the network or is of a display

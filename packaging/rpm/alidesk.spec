@@ -5,7 +5,8 @@ Version: %{version_of_it}
 Release: 1%{?dist}
 Summary: Desktops of this machine, used from a browser
 License: AGPL-3.0-or-later
-ExclusiveArch: x86_64
+# (it is of the one it was built on)
+ExclusiveArch: x86_64 aarch64
 
 # What rpmbuild does not find by itself. First what is only opened as it runs
 Requires: libEGL.so.1()(64bit)

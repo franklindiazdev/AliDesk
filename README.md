@@ -454,6 +454,11 @@ ONLY=deb scripts/build.sh  # the same, without the .rpm in build/packages
 scripts/check_systems.sh   # and tries it, with the tests of the programs, in a container of each system
 ```
 
+It is built for the kind of machine that builds it, and nothing here builds on one for the other: with an Intel or AMD
+processor the packages are `amd64` (`x86_64`, as an .rpm calls it), and with a 64-bit ARM one they are `arm64`
+(`aarch64`). So the package for an ARM machine is made on one, with the same commands, and Docker. The virtual machines
+of `scripts/vm/` are `x86_64` alone, so what takes one of them is not tried on ARM.
+
 `scripts/build.sh` says at its beginning what its parts are and where it leaves each: `scripts/build.sh programs` builds
 only the programs, and what they take of the others if that is not there or would be another one now. `JOBS=4` has it
 take that many processors. What it makes says nothing of where it was built, whose folder is `/alidesk` in the container.
