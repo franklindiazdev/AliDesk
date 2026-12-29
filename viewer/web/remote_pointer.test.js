@@ -22,6 +22,7 @@ const canvas = {
     requestPointerLock(options) {
         return new Promise((grant, refuse) => asked.push({ options, grant, refuse }));
     },
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
 };
 // The page: who has the lock, whether it has the front, and how many times the lock was given back
 const page = { front: true, given_back: 0 };
@@ -37,11 +38,13 @@ globalThis.document = {
 
 const { remote_display_pointer_hooks, remote_display_hold_pointer } = await import("./remote_display.js");
 
-// What Rust was told since the last time this was asked: ["held", held, by_user] and ["moved", x, y]
+// What Rust was told since the last time this was asked: ["held", held, by_user], ["moved", x, y] and
+// ["pointed", x, y]
 const told = [];
 remote_display_pointer_hooks(
     (held, by_user) => told.push(["held", held, by_user]),
     (x, y) => told.push(["moved", x, y]),
+    (x, y) => told.push(["pointed", x, y]),
 );
 const heard = () => told.splice(0);
 
@@ -196,4 +199,13 @@ test("wanted again before the browser has given it back, it is asked for once it
     remote_display_hold_pointer(false);
     lock(false);
     assert.equal(asked.length, 0);
+});
+
+test("a browser that does not say where the mouse is as it moves says it with each frame, and Rust is told then", () => {
+    start();
+    // This one has no `pointerrawupdate` (remote_mouse.test.js has one that does)
+    fire("pointerrawupdate", { target: canvas, pointerType: "mouse", clientX: 30, clientY: 40, timeStamp: 9000 });
+    assert.deepEqual(heard(), []);
+    fire("pointermove", { target: canvas, pointerType: "mouse", clientX: 31, clientY: 40, timeStamp: 9010, movementX: 1, movementY: 0 });
+    assert.deepEqual(heard(), [["pointed", 31, 40]]);
 });

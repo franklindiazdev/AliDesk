@@ -8,7 +8,8 @@
 // number there (`RemoteId`): two nodes may give the same number to theirs. What is done on a window goes
 // to its compositor: the mouse, to the one whose window is under the pointer; what is typed, to the one
 // of the window in use. A button that goes down goes to all of them: for the others it went down off
-// their windows, which is when their apps close their menus.
+// their windows, which is when their apps close their menus. Where the mouse goes is told as the browser
+// says it, with no frame of the page waited for (`Mouse`).
 // What an app shows over a window (a menu, a tooltip: a popup) is kept as one more window, that knows
 // which one it is over and where: that one is not the desktop's to place.
 // What an app asks to have done with its window (moved, maximized, minimized) is not heard: there is
@@ -81,6 +82,7 @@ pub struct RemoteDisplay {
     pointer_asked: Option<RemoteId>,
     pointer_held: Option<RemoteId>,
     moved: egui::Vec2,
+    mouse: Rc<RefCell<Mouse>>, // where the mouse goes between two frames: what the browser calls about it has this too
     // Which of Shift, Ctrl and the like the keys said are held, if they said it since the last frame (`held_by_now`)
     held_by_now: Option<Modifiers>,
     #[cfg(target_arch = "wasm32")]
@@ -117,13 +119,59 @@ enum Said {
     PointerMoved { x: f32, y: f32 },
 }
 
+// What the pointer may be on as the mouse moves: a window, where on the page its corner is, and the part of the
+// page in which the pointer is on it. In points
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub window: RemoteId,
+    pub corner: egui::Pos2,
+    pub within: egui::Rect,
+}
+
+// What a compositor was last told of where the pointer is, so that it is told only when it moves: on which of its
+// windows, and where in it. None: on none of them. Whoever tells it has this, and there are two: the frames of the
+// page, and what hears of the mouse between them (`Mouse`)
+type Pointer = Rc<Cell<Option<(WindowId, i32, i32)>>>;
+
+// The mouse between two frames of the page. The browser says where it is each time it moves (`pointed` in
+// web/remote_display.js): sooner than egui hears of it, which is with the next frame, and more often, a mouse
+// saying it up to a thousand times a second and egui having it once per frame of the screen. So the compositor
+// is told here, there and then: what is drawn with the mouse comes after it by that much less, and has more of
+// where it went. A frame leaves what the pointer may be on until the next (`RemoteDisplay::aim`). And it is the
+// frame that says that the pointer comes to the windows of a compositor and that it leaves them: this only moves
+// it among them
+#[derive(Default)]
+struct Mouse {
+    places: Vec<(Place, Pointer)>, // what it may be on, the one in front last, each with what its compositor was told
+    zoom: f32,                     // a point of the page, in the pixels of the browser
+    at: Option<egui::Pos2>,        // where it last was, on the page in points: see `RemoteDisplay::mouse_at`
+}
+
+impl Mouse {
+    // It is there now: from the corner of the canvas, in the pixels of the browser
+    fn pointed(&mut self, x: f32, y: f32) {
+        if self.places.is_empty() {
+            return;
+        }
+        let at = egui::pos2(x, y) / self.zoom;
+        self.at = Some(at);
+        let Some((place, pointer)) = self.places.iter().rev().find(|(place, _)| place.within.contains(at)) else { return };
+        let on = at - place.corner;
+        let (window, x, y) = (place.window.window, on.x.floor() as i32, on.y.floor() as i32);
+        if pointer.get().is_some_and(|told| told != (window, x, y)) {
+            pointer.set(Some((window, x, y)));
+            js::remote_display_send(place.window.compositor as u32, &ToCompositor::PointerAt { window, x, y }.encode());
+        }
+    }
+}
+
 // One of the compositors: the connection to it, and the windows of its apps
 struct Compositor {
     number: usize, // what it is known by
     windows: Vec<RemoteWindow>,
     in_use: Option<WindowId>, // the window it was last told is in use
     // What it was last told of the mouse and the keyboard, so that it is told only what changes
-    pointer: Option<(WindowId, i32, i32)>, // where the pointer is: on which window, and where in it
+    pointer: Pointer,                      // where the pointer is: on which window, and where in it
     buttons: Vec<Button>,                  // the buttons of the mouse that are down
     pointer_held: Option<WindowId>,        // the window the pointer is held for (`ToCompositor::PointerHeld`)
     held: Modifiers,                       // which of Shift, Ctrl and the like are held
@@ -332,11 +380,37 @@ impl RemoteDisplay {
         }
     }
 
+    // What the pointer may be on wherever the mouse goes from now until this is said again, the one in front last,
+    // and how much bigger than the browser would the page is shown (`zoom`). From a frame of the page, for the
+    // browser to move the pointer by until the next one (`Mouse`)
+    pub fn aim(&mut self, places: &[Place], zoom: f32) {
+        let mut mouse = self.mouse.borrow_mut();
+        mouse.zoom = zoom;
+        mouse.places.clear();
+        for place in places {
+            if let Some(compositor) = self.compositors.get(place.window.compositor) {
+                mouse.places.push((*place, compositor.pointer.clone()));
+            }
+        }
+    }
+
+    // Where the browser last said the mouse is, on the page in points, if egui has not heard of the pointer since:
+    // then it is newer than what egui has, and a frame that told the compositor egui's would take the pointer back
+    // to where it was. `heard`: egui has in this frame, which is after all the browser said until now, and it is
+    // forgotten. None: egui knows best
+    pub fn mouse_at(&mut self, heard: bool) -> Option<egui::Pos2> {
+        let mut mouse = self.mouse.borrow_mut();
+        if heard {
+            mouse.at = None;
+        }
+        mouse.at
+    }
+
     // Once per frame, once the desktop has said where the pointer is: over a window, the pointer has
     // the shape its app asks for, unless the desktop wants one of its own there (`desktop_has_one`: the
     // edges of the window); anywhere else, the desktop's. The browser is told when that changes
     pub fn show_pointer(&mut self, desktop_has_one: bool) {
-        let under = self.compositors.iter().find(|compositor| compositor.pointer.is_some());
+        let under = self.compositors.iter().find(|compositor| compositor.pointer.get().is_some());
         let apps = under.and_then(|compositor| compositor.shape.as_ref()).filter(|_| !desktop_has_one);
         let wanted = match apps {
             None => String::new(),
@@ -422,10 +496,12 @@ impl RemoteDisplay {
     // the pointer is on none, none is in use, and what is typed is the page's. Otherwise the browser would go
     // on sending every key to an app nobody sees, the Enter for the button of the notice too. Once they are in
     // sight again, the window takes the keyboard back by itself (screen.rs). And the pointer is held for none
-    // of them: it is the page's again
+    // of them: it is the page's again. Where the browser said the mouse is counts no more: what egui hears of
+    // the pointer meanwhile is newer, and no frame of the desktop says that it did (`mouse_at`)
     pub fn covered(&mut self) {
         self.let_go();
         self.pointer_away();
+        self.mouse.borrow_mut().at = None;
         self.hold_pointer(None);
         self.use_window(None);
         self.want_keys(false);
@@ -447,7 +523,7 @@ impl RemoteDisplay {
     // The wheel turned: how far to go, right and down, in pixels. For the compositor of the window the
     // pointer is on
     pub fn scroll(&mut self, x: f32, y: f32) {
-        if let Some(compositor) = self.compositors.iter_mut().find(|compositor| compositor.pointer.is_some()) {
+        if let Some(compositor) = self.compositors.iter_mut().find(|compositor| compositor.pointer.get().is_some()) {
             compositor.send(ToCompositor::Scroll { x, y });
         }
     }
@@ -456,7 +532,7 @@ impl RemoteDisplay {
     // on a trackpad, or it is up by now) it goes down for this, and up a moment after the last turn (`end_zoom`). `now`,
     // by egui's clock
     pub fn zoom(&mut self, x: f32, y: f32, now: f64) {
-        if let Some(compositor) = self.compositors.iter_mut().find(|compositor| compositor.pointer.is_some()) {
+        if let Some(compositor) = self.compositors.iter_mut().find(|compositor| compositor.pointer.get().is_some()) {
             compositor.zoom(x, y, now + CTRL_STAYS);
         }
     }
@@ -634,7 +710,10 @@ impl RemoteDisplay {
         let on_held = move |held: bool, by_user: bool| tell(Said::PointerHeld { held, by_user });
         let tell = said(self.said.clone(), ctx.clone());
         let on_moved = move |x: f32, y: f32| tell(Said::PointerMoved { x, y });
-        let capture = js::Capture::new(on_held, on_moved);
+        // Where the mouse is waits for no frame: its compositor is told from here (`Mouse`)
+        let mouse = self.mouse.clone();
+        let on_pointed = move |x: f32, y: f32| mouse.borrow_mut().pointed(x, y);
+        let capture = js::Capture::new(on_held, on_moved, on_pointed);
         self.hooks = Some(js::Hooks::new(on_key, video, clipboard, capture));
     }
 }
@@ -645,7 +724,7 @@ impl Compositor {
             number,
             windows: Vec::new(),
             in_use: None,
-            pointer: None,
+            pointer: Pointer::default(),
             buttons: Vec::new(),
             pointer_held: None,
             held: Modifiers::default(),
@@ -826,7 +905,7 @@ impl Compositor {
     }
 
     fn pointer_at(&mut self, window: WindowId, x: i32, y: i32) {
-        if self.pointer.replace((window, x, y)) != Some((window, x, y)) {
+        if self.pointer.replace(Some((window, x, y))) != Some((window, x, y)) {
             self.send(ToCompositor::PointerAt { window, x, y });
         }
     }
@@ -950,7 +1029,8 @@ impl Compositor {
             // of none in use, nor of the desktop
             Event::Connected | Event::Disconnected { .. } => {
                 self.windows.clear();
-                (self.in_use, self.pointer, self.desktop) = (None, None, None);
+                (self.in_use, self.desktop) = (None, None);
+                self.pointer.set(None);
                 self.pointer_held = None; // nor of a pointer held
                 (self.buttons, self.held, self.zooms_until) = (Vec::new(), Modifiers::default(), None);
                 // What the clipboards knew of each other stands: a link that drops and comes back
@@ -1328,7 +1408,7 @@ mod js {
         // Or a picture an app drew: RGBA, `x` and `y` the point of it that points. `number` tells it
         // from the others, to make it into what the browser shows once
         pub fn remote_display_pointer_picture(number: u32, width: u32, height: u32, x: u32, y: u32, pixels: &[u8]);
-        fn remote_display_pointer_hooks(on_held: &Closure<dyn FnMut(bool, bool)>, on_moved: &Closure<dyn FnMut(f32, f32)>);
+        fn remote_display_pointer_hooks(on_held: &Closure<dyn FnMut(bool, bool)>, on_moved: &Closure<dyn FnMut(f32, f32)>, on_pointed: &Closure<dyn FnMut(f32, f32)>);
         // The pointer is wanted held for the desktop (the browser's lock of it, on the canvas), or no
         // longer. Whether the browser holds it is told later (`on_held`), if it does
         pub fn remote_display_hold_pointer(hold: bool);
@@ -1372,15 +1452,21 @@ mod js {
     }
 
     // What the browser calls about the pointer it holds for the desktop: that it has it, or no longer
-    // (and whether the user took it back), and how far the mouse moves meanwhile
+    // (and whether the user took it back), and how far the mouse moves meanwhile. And, while it does not
+    // hold it, where the mouse is each time it moves: from the corner of the canvas, in its own pixels
     pub struct Capture {
         on_held: Closure<dyn FnMut(bool, bool)>,
         on_moved: Closure<dyn FnMut(f32, f32)>,
+        on_pointed: Closure<dyn FnMut(f32, f32)>,
     }
 
     impl Capture {
-        pub fn new(on_held: impl FnMut(bool, bool) + 'static, on_moved: impl FnMut(f32, f32) + 'static) -> Self {
-            Self { on_held: Closure::<dyn FnMut(bool, bool)>::new(on_held), on_moved: Closure::<dyn FnMut(f32, f32)>::new(on_moved) }
+        pub fn new(on_held: impl FnMut(bool, bool) + 'static, on_moved: impl FnMut(f32, f32) + 'static, on_pointed: impl FnMut(f32, f32) + 'static) -> Self {
+            Self {
+                on_held: Closure::<dyn FnMut(bool, bool)>::new(on_held),
+                on_moved: Closure::<dyn FnMut(f32, f32)>::new(on_moved),
+                on_pointed: Closure::<dyn FnMut(f32, f32)>::new(on_pointed),
+            }
         }
     }
 
@@ -1399,7 +1485,7 @@ mod js {
             remote_display_keys(&on_key);
             remote_display_video(&video.on_decodes, &video.on_decoded, &video.on_not_decoded);
             remote_display_clipboard(&clipboard.on_pasted, &clipboard.on_read, &clipboard.on_written);
-            remote_display_pointer_hooks(&capture.on_held, &capture.on_moved);
+            remote_display_pointer_hooks(&capture.on_held, &capture.on_moved, &capture.on_pointed);
             Self { _on_key: on_key, _video: video, _clipboard: clipboard, _capture: capture }
         }
     }
@@ -1699,6 +1785,11 @@ impl RemoteDisplay {
     // And that the mouse moved this far
     pub fn browser_moved(&mut self, x: f32, y: f32) {
         self.hear_the_browser(Said::PointerMoved { x, y });
+    }
+
+    // And where the mouse is, as it moves: from the corner of the canvas, in the pixels of the browser
+    pub fn browser_pointed(&mut self, x: f32, y: f32) {
+        self.mouse.borrow_mut().pointed(x, y);
     }
 }
 
@@ -2502,6 +2593,51 @@ mod tests {
         display.desktop_size(1500, 900);
         let desktop = ToCompositor::Desktop { width: 1500, height: 900 };
         assert_eq!(RemoteDisplay::told_to(), [(0, desktop.clone()), (1, desktop)]);
+    }
+
+    // A window that is 100 pixels wide and high on the page, that far right of its corner
+    fn placed(window: RemoteId, x: f32) -> Place {
+        let corner = egui::pos2(x, 0.0);
+        Place { window, corner, within: egui::Rect::from_min_size(corner, egui::vec2(100.0, 100.0)) }
+    }
+
+    #[test]
+    fn the_browser_moves_the_pointer_among_the_windows_of_the_compositor_it_is_on() {
+        let (mut display, _ctx) = two_nodes();
+        display.pointer_at(of(0, 3), 10, 20);
+        display.aim(&[placed(of(0, 3), 0.0), placed(of(1, 3), 100.0)], 1.0);
+        RemoteDisplay::told_to();
+        display.browser_pointed(30.0, 40.0);
+        // Onto a window of the other one: its compositor and the one it leaves are told by the frame of the page
+        display.browser_pointed(130.0, 40.0);
+        assert_eq!(RemoteDisplay::told_to(), [(0, ToCompositor::PointerAt { window: 3, x: 30, y: 40 })]);
+        // Which then has it where the browser last said the mouse is, until egui hears of it
+        assert_eq!(display.mouse_at(false), Some(egui::pos2(130.0, 40.0)));
+        assert_eq!(display.mouse_at(true), None);
+        assert_eq!(display.mouse_at(false), None);
+    }
+
+    #[test]
+    fn where_the_browser_said_the_mouse_is_is_forgotten_under_a_notice() {
+        // What egui hears of the pointer while the desktop is covered is newer, and nobody says here that it did
+        let (mut display, _ctx) = two_nodes();
+        display.pointer_at(of(0, 3), 10, 20);
+        display.aim(&[placed(of(0, 3), 0.0)], 1.0);
+        display.browser_pointed(30.0, 40.0);
+        display.covered();
+        assert_eq!(display.mouse_at(false), None);
+    }
+
+    #[test]
+    fn where_the_browser_says_the_mouse_is_is_in_its_own_pixels() {
+        // The desktop is shown twice as big as the browser would: a pixel of its own is half a point of it
+        let (mut display, _ctx) = two_nodes();
+        display.pointer_at(of(0, 3), 10, 20);
+        display.aim(&[placed(of(0, 3), 0.0)], 2.0);
+        RemoteDisplay::told_to();
+        display.browser_pointed(61.0, 81.0);
+        assert_eq!(RemoteDisplay::told_to(), [(0, ToCompositor::PointerAt { window: 3, x: 30, y: 40 })]);
+        assert_eq!(display.mouse_at(false), Some(egui::pos2(30.5, 40.5)));
     }
 
     #[test]

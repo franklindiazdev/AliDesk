@@ -578,7 +578,7 @@ export function remote_display_pointer_picture(number, width, height, x, y, pixe
 // the mouse moves meanwhile. The browser has rules of its own for it, which nothing here changes: it
 // gives the lock only after a click or a key of the user (or to a page that gave it back by itself), and
 // Esc always takes it away, without the page being given that key
-let capture = null; // { on_held(held, by_user), on_moved(x, y) } of Rust, while it wants them
+let capture = null; // { on_held(held, by_user), on_moved(x, y), on_pointed(x, y) } of Rust, while it wants them
 let pointer_wanted = false; // what Rust last said: it wants the pointer held
 let has_pointer = false; // the canvas has the lock, as Rust was last told
 let giving_back = false; // the lock is on its way back because Rust said so: not the user's doing
@@ -588,8 +588,8 @@ let escape_at = -Infinity; // when an Esc the page was given last went down, by 
 // that gives the page that key
 const ESCAPE_MS = 500;
 
-export function remote_display_pointer_hooks(on_held, on_moved) {
-    capture = { on_held, on_moved };
+export function remote_display_pointer_hooks(on_held, on_moved, on_pointed) {
+    capture = { on_held, on_moved, on_pointed };
 }
 
 // Rust wants the pointer held (true), or no longer. The browser may refuse (no click yet): then
@@ -652,9 +652,57 @@ function moved(e) {
     if (x || y) capture.on_moved(x, y);
 }
 
+// Where the mouse is over the desktop, each time it moves: Rust is told there and then (`capture.on_pointed`),
+// and tells the session, so that what is drawn with the mouse comes as little after it as can be. The page hears
+// of a mouse that moved once per frame of the screen, with the frame (`pointermove`, and the `mousemove` egui
+// listens to): up to 16 ms after it did, and with one place of the several a mouse says meanwhile. A browser
+// that has it says each of them as it comes, with `pointerrawupdate`; in one that has not, this hears what egui
+// does, and Rust still tells the session before its frame. What a finger does is left to egui, which knows of
+// two that pinch; and so is a mouse that is not over the canvas (over a notice), which egui does not follow
+const MOVES = "onpointerrawupdate" in window ? "pointerrawupdate" : "pointermove";
+
+// The session is told where it is no more often than this, in milliseconds: a mouse for games says it up to
+// 8000 times a second, which is of no use to what draws 60 times in one and would be as many messages. Four
+// times what the frames gave is as fine as a good mouse was for the apps before, and what an office one says
+// all goes
+const POINT_MS = 4;
+let pointed_at = -Infinity; // when the mouse was where Rust was last told it is, by the clock of its events
+let waiting = null; // { x, y, at, timer }: where it was since, and when, which Rust is told if no other comes
+
+function point(x, y, at) {
+    clearTimeout(waiting?.timer);
+    waiting = null;
+    pointed_at = at;
+    capture.on_pointed(x, y);
+}
+
+// The mouse stopped where it last was, or the browser has said no more of it: nothing else will tell Rust
+function stopped() {
+    const { x, y, at } = waiting;
+    waiting = null;
+    if (capture?.on_pointed && !has_pointer) point(x, y, at);
+}
+
+// From the corner of the canvas, in whole pixels of the browser: as the browser says it to egui, which would have
+// the pointer a pixel from here otherwise where the page is shown bigger or smaller. One that comes too soon after
+// the last waits for the next, which takes its place: Rust is never told an older one after a newer
+function pointed(e) {
+    const canvas = document.getElementById("the_canvas_id");
+    if (!capture?.on_pointed || has_pointer || e.pointerType === "touch" || !canvas || e.target !== canvas) return;
+    const box = canvas.getBoundingClientRect();
+    const [x, y, at] = [Math.floor(e.clientX) - box.left, Math.floor(e.clientY) - box.top, e.timeStamp];
+    const wait = pointed_at + POINT_MS - at;
+    if (wait <= 0) {
+        point(x, y, at);
+    } else {
+        waiting = { x, y, at, timer: waiting?.timer ?? setTimeout(stopped, wait) };
+    }
+}
+
 // Before anything else of the page hears of them, as the keys: an event of the document passes here
 window.addEventListener("pointerlockchange", lock_changed, true);
 window.addEventListener("pointermove", moved, true);
+window.addEventListener(MOVES, pointed, true);
 
 // For the browser's console: what went wrong, for whoever is setting this up
 export function remote_display_warn(text) {

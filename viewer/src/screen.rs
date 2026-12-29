@@ -4,6 +4,9 @@
 // desktop has drawn itself that big it is seen as it was. While there is none, the page says it is connecting.
 // What is done with the mouse on it is the desktop's: it is told where the pointer is, in its own pixels,
 // and what the buttons and the wheel do. And so is all that is typed: there is nothing else on the page.
+// Where the pointer is, it is told as the mouse moves, which the browser says before the page has a frame
+// with it: each frame leaves what the pointer may be on until the next (`point`, and `Mouse` in
+// devices/remote_display.rs).
 // What an app shows over the window as a window of its own (a popup) is drawn where it put it. For it to
 // put it where it fits, the session is told how big the page is and where on it the window is.
 // The pointer is held for an app that wants it (`RemoteWindow::wants_pointer`: a game in the first
@@ -18,7 +21,7 @@ use std::time::Duration;
 use eframe::egui;
 use remote_protocol::{Button, Modifiers};
 
-use crate::devices::remote_display::{RemoteDisplay, RemoteId};
+use crate::devices::remote_display::{Place, RemoteDisplay, RemoteId};
 
 // The desktop is asked for another size no sooner than this after the last time, in seconds: while the edge
 // of the browser's window is dragged, the page has a new one in every frame, and the desktop places
@@ -144,10 +147,9 @@ fn draw(painter: &egui::Painter, corner: egui::Pos2, display: &RemoteDisplay) ->
     drawn
 }
 
-// What the pointer is over: the one in front, if there are two
-fn under<'a>(ctx: &egui::Context, drawn: &'a [Drawn]) -> Option<&'a Drawn> {
-    let pointer = ctx.input(|input| input.pointer.latest_pos())?;
-    drawn.iter().rev().find(|drawn| drawn.place.contains(pointer))
+// What the pointer is over, there: the one in front, if there are two
+fn under(pointer: Option<egui::Pos2>, drawn: &[Drawn]) -> Option<&Drawn> {
+    drawn.iter().rev().find(|drawn| pointer.is_some_and(|pointer| drawn.place.contains(pointer)))
 }
 
 // Asks for the pointer to be held for the desktop, if its app wants it, and gives it back: see the top of
@@ -162,7 +164,8 @@ fn capture(ctx: &egui::Context, display: &mut RemoteDisplay, mouse: &mut Mouse, 
         return;
     }
     // A click, which also asks again a browser that refused before. Or it starts to want it now
-    if under(ctx, drawn).is_some() && (!before || ctx.input(|input| input.pointer.any_pressed())) {
+    let pointer = ctx.input(|input| input.pointer.latest_pos());
+    if under(pointer, drawn).is_some() && (!before || ctx.input(|input| input.pointer.any_pressed())) {
         display.hold_pointer(Some(desktop));
     }
 }
@@ -171,6 +174,13 @@ fn capture(ctx: &egui::Context, display: &mut RemoteDisplay, mouse: &mut Mouse, 
 // buttons and its wheel did on the desktop
 fn point(ctx: &egui::Context, display: &mut RemoteDisplay, mouse: &mut Mouse, drawn: &[Drawn]) {
     let (pointer, events, now) = ctx.input(|input| (input.pointer.latest_pos(), input.events.clone(), input.time));
+    // The browser says where the mouse is before egui hears of it, and the session was told then: in a frame in
+    // which egui heard nothing of the pointer, that is where it is, and not where egui last had it
+    let of_the_pointer = |event: &egui::Event| {
+        use egui::Event::{PointerButton, PointerGone, PointerMoved, Touch};
+        matches!(event, PointerMoved(_) | PointerButton { .. } | PointerGone | Touch { .. })
+    };
+    let pointer = display.mouse_at(events.iter().any(of_the_pointer)).or(pointer);
     // What the pointer is on: what a button went down on while it is held, even out of it, and none if
     // it went down on none; otherwise what is under it. And while the browser holds the pointer for the
     // desktop, that, where the pointer was: it does not move there (what moves is told apart)
@@ -179,7 +189,7 @@ fn point(ctx: &egui::Context, display: &mut RemoteDisplay, mouse: &mut Mouse, dr
     let on = match (captured, held) {
         (Some(captured), _) => Some(captured),
         (None, Some(held)) => held.and_then(|held| drawn.iter().find(|drawn| drawn.window == held)),
-        (None, None) => under(ctx, drawn),
+        (None, None) => under(pointer, drawn),
     };
     match (on, pointer) {
         (Some(on), Some(pointer)) => {
@@ -229,6 +239,16 @@ fn point(ctx: &egui::Context, display: &mut RemoteDisplay, mouse: &mut Mouse, dr
         true => mouse.held.or(Some(on.map(|on| on.window))),
         false => None,
     };
+    // Until the next frame the browser says where the mouse goes, and the pointer goes with it: on what a button
+    // is held on, wherever that is, or on what it is over. Not one that is held for the desktop, which stays
+    let anywhere = |drawn: &Drawn| Place { window: drawn.window, corner: drawn.place.min, within: egui::Rect::EVERYTHING };
+    let over = |drawn: &Drawn| Place { window: drawn.window, corner: drawn.place.min, within: drawn.place };
+    let places: Vec<Place> = match (captured, mouse.held) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(held)) => drawn.iter().filter(|drawn| Some(drawn.window) == held).map(anywhere).collect(),
+        (None, None) => drawn.iter().map(over).collect(),
+    };
+    display.aim(&places, ctx.zoom_factor());
 }
 
 fn button_of(button: egui::PointerButton) -> Button {
@@ -661,6 +681,83 @@ mod tests {
             page.display.browser_typed("Control", "ControlLeft", 0, false);
             assert_eq!(RemoteDisplay::told().last(), Some(&UP));
         }
+    }
+
+    // The pointer is on the desktop, there
+    fn on_the_desktop(x: i32, y: i32) -> ToCompositor {
+        ToCompositor::PointerAt { window: 7, x, y }
+    }
+
+    #[test]
+    fn the_session_is_told_where_the_mouse_goes_as_the_browser_says_it_and_not_again_by_the_frame() {
+        let mut page = Page::with_the_desktop();
+        page.pass(vec![moved(10.6, 20.2)]);
+        RemoteDisplay::told();
+        // The browser says where the mouse is each time it moves, before the page has a frame with it
+        page.display.browser_pointed(31.0, 40.0);
+        page.display.browser_pointed(33.0, 41.0);
+        assert_eq!(RemoteDisplay::told(), [on_the_desktop(31, 40), on_the_desktop(33, 41)]);
+        // By the frame that comes then egui has heard of the last of them: there is nothing new to tell
+        assert_eq!(page.told(vec![moved(33.0, 41.0)]), []);
+    }
+
+    #[test]
+    fn a_frame_with_no_news_of_the_mouse_leaves_the_pointer_where_the_browser_said() {
+        // One made for what the desktop drew: egui has the pointer where it last heard of it, which is older
+        let mut page = Page::with_the_desktop();
+        page.pass(vec![moved(10.0, 20.0)]);
+        page.display.browser_pointed(50.0, 60.0);
+        RemoteDisplay::told();
+        assert_eq!(page.told(Vec::new()), []);
+        // What egui hears after that is newer: of a finger, which the browser says nothing of sooner
+        assert_eq!(page.told(vec![moved(70.0, 80.0)]), [on_the_desktop(70, 80)]);
+        assert_eq!(page.told(Vec::new()), [], "what the browser said before it is forgotten");
+    }
+
+    #[test]
+    fn the_browser_moves_the_pointer_only_from_where_a_frame_left_it() {
+        let mut page = Page::with_the_desktop();
+        page.display.browser_pointed(50.0, 60.0);
+        assert_eq!(RemoteDisplay::told(), [], "that the pointer is on the desktop is for a frame to say");
+        assert_eq!(page.told(Vec::new()), [on_the_desktop(50, 60)]);
+        // With a notice over the desktop the pointer is on nothing, wherever the mouse goes
+        page.display.covered();
+        RemoteDisplay::told();
+        page.display.browser_pointed(51.0, 60.0);
+        assert_eq!(RemoteDisplay::told(), []);
+    }
+
+    #[test]
+    fn the_browser_moves_the_pointer_onto_what_it_is_over_and_on_what_a_button_went_down_on_while_it_is_held() {
+        let mut page = Page::with_the_desktop();
+        page.display.pop(&page.ctx, 8, 7, [40, 30], (100, 50));
+        page.pass(vec![moved(10.0, 20.0)]);
+        RemoteDisplay::told();
+        page.display.browser_pointed(110.0, 60.0);
+        assert_eq!(RemoteDisplay::told(), [ToCompositor::PointerAt { window: 8, x: 10, y: 10 }]);
+        // Dragged out of the popup, and out of the page: it is the popup's until the button is let go
+        page.pass(vec![button(110.0, 60.0, true)]);
+        RemoteDisplay::told();
+        page.display.browser_pointed(90.0, -5.0);
+        assert_eq!(RemoteDisplay::told(), [ToCompositor::PointerAt { window: 8, x: -10, y: -55 }]);
+        page.pass(vec![button(90.0, -5.0, false)]);
+        RemoteDisplay::told();
+        page.display.browser_pointed(90.0, 60.0);
+        assert_eq!(RemoteDisplay::told(), [on_the_desktop(90, 60)]);
+    }
+
+    #[test]
+    fn the_pointer_held_for_an_app_stays_where_it_was_whatever_the_browser_says_of_the_mouse() {
+        let mut page = Page::wanting();
+        page.pass(vec![moved(10.0, 20.0)]);
+        page.pass(vec![button(10.0, 20.0, true)]);
+        page.pass(vec![button(10.0, 20.0, false)]);
+        page.display.browser_holds(true, false);
+        page.pass(Vec::new());
+        RemoteDisplay::told();
+        page.display.browser_pointed(300.0, 300.0);
+        assert_eq!(RemoteDisplay::told(), []);
+        assert_eq!(page.told(Vec::new()), []);
     }
 
     #[test]
