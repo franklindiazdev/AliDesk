@@ -1081,6 +1081,45 @@ mod tests {
             self.0.write_all(&bytes).unwrap();
         }
 
+        // One with a window (its surface is 7), which has the pointer (10), and what can hold it there (6) or say how far
+        // it moves (11). What it asks for after that is numbered from 12: no number can be left out
+        fn with_a_window(display: &mut Display<Compositor>, compositor: &mut Compositor) -> App {
+            let (app, its_own) = UnixStream::pair().unwrap();
+            compositor.add_app(app);
+            let mut app = App(its_own);
+            app.asks(1, 1, &[2]); // (of what it has from the start, the registry)
+            display.dispatch_clients(compositor).unwrap();
+            compositor.flush_apps();
+            let offered = app.offered();
+            for (name, id) in [("wl_compositor", 3), ("xdg_wm_base", 4), ("wl_seat", 5), ("zwp_pointer_constraints_v1", 6)] {
+                app.takes(&offered, name, 1, id);
+            }
+            app.asks(3, 0, &[7]); // a surface
+            app.asks(4, 2, &[8, 7]); // which is a window
+            app.asks(8, 1, &[9]);
+            app.asks(5, 0, &[10]); // the pointer
+            app.takes(&offered, "zwp_relative_pointer_manager_v1", 1, 11);
+            display.dispatch_clients(compositor).unwrap();
+            app
+        }
+
+        // How far it was told that the mouse moved, each time since it last looked, by the one (12) that says it
+        fn moved(&mut self) -> Vec<[f64; 2]> {
+            let mut said = [0; 4096];
+            let count = self.0.read(&mut said).unwrap();
+            let (mut said, mut moved) = (&said[..count], Vec::new());
+            let word = |bytes: &[u8], at: usize| u32::from_ne_bytes(bytes[at * 4..][..4].try_into().unwrap());
+            while !said.is_empty() {
+                let (event, rest) = said.split_at((word(said, 1) >> 16) as usize);
+                if word(event, 0) == 12 {
+                    // (after the time, in 256ths)
+                    moved.push([4, 5].map(|at| f64::from(word(event, at) as i32) / 256.0));
+                }
+                said = rest;
+            }
+            moved
+        }
+
         // What the compositor offers, once it has said so: the number and the name of each interface
         fn offered(&mut self) -> Vec<(u32, String)> {
             let mut said = [0; 4096];
@@ -1117,21 +1156,8 @@ mod tests {
         let events: EventLoop<Compositor> = EventLoop::try_new().unwrap();
         let mut display: Display<Compositor> = Display::new().unwrap();
         let mut compositor = Compositor::new(&display.handle(), events.handle(), None, None);
-        let (app, its_own) = UnixStream::pair().unwrap();
-        compositor.add_app(app);
-        let mut app = App(its_own);
-        app.asks(1, 1, &[2]); // (of what it has from the start, the registry)
-        display.dispatch_clients(&mut compositor).unwrap();
-        compositor.flush_apps();
-        let offered = app.offered();
-        for (name, id) in [("wl_compositor", 3), ("xdg_wm_base", 4), ("wl_seat", 5), ("zwp_pointer_constraints_v1", 6)] {
-            app.takes(&offered, name, 1, id);
-        }
-        app.asks(3, 0, &[7]); // a surface
-        app.asks(4, 2, &[8, 7]); // which is a window
-        app.asks(8, 1, &[9]);
-        app.asks(5, 0, &[10]); // the pointer
-        app.asks(6, 1, &[11, 7, 10, 0, 1]); // held on that surface, anywhere on it, for once
+        let mut app = App::with_a_window(&mut display, &mut compositor);
+        app.asks(6, 1, &[12, 7, 10, 0, 1]); // held on that surface, anywhere on it, for once
         display.dispatch_clients(&mut compositor).unwrap();
         compositor.views[0].window.draw([1, 1], Rect::whole([1, 1]), &[7; 4], ByteOrder::Rgba, false);
 
@@ -1161,6 +1187,35 @@ mod tests {
             [ToDesktop::Hello { .. }, ToDesktop::Pointer { .. }, ToDesktop::WindowOpened { .. }, ToDesktop::Frame(_)]
         );
         assert!(as_the_first, "{told:?}");
+    }
+
+    // The X server has the mouse be the device of its buttons only if it is told how far it moved (pointer.rs)
+    #[test]
+    fn an_app_is_told_how_far_the_mouse_moved_unless_it_waits_to_hold_it() {
+        let events: EventLoop<Compositor> = EventLoop::try_new().unwrap();
+        let mut display: Display<Compositor> = Display::new().unwrap();
+        let mut compositor = Compositor::new(&display.handle(), events.handle(), None, None);
+        let mut app = App::with_a_window(&mut display, &mut compositor);
+        app.asks(11, 1, &[12, 10]); // how far that pointer moves
+        display.dispatch_clients(&mut compositor).unwrap();
+        let window = compositor.views[0].window.id;
+        let told = |compositor: &mut Compositor, app: &mut App, x, y| {
+            compositor.pointer_at(window, x, y);
+            compositor.flush_apps();
+            app.moved()
+        };
+        assert_eq!(told(&mut compositor, &mut app, 10, 10), [[0.0; 2]; 0], "it comes to the window");
+        assert_eq!(told(&mut compositor, &mut app, 13, 6), [[3.0, -4.0]]);
+        compositor.pointer_button(Button::Left, true);
+        assert_eq!(told(&mut compositor, &mut app, 13, 9), [[0.0, 3.0]], "with a button held");
+        assert_eq!(told(&mut compositor, &mut app, 13, 9), [[0.0; 2]], "it is where it was");
+        // It wants the pointer held, and the desktop does not hold it yet
+        app.asks(6, 1, &[13, 7, 10, 0, 2]);
+        display.dispatch_clients(&mut compositor).unwrap();
+        assert_eq!(told(&mut compositor, &mut app, 20, 20), [[0.0; 2]; 0]);
+        app.asks(13, 0, &[]); // no longer
+        display.dispatch_clients(&mut compositor).unwrap();
+        assert_eq!(told(&mut compositor, &mut app, 21, 20), [[1.0, 0.0]]);
     }
 
     const SIZE: [u32; 2] = [100, 80];

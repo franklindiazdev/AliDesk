@@ -90,7 +90,7 @@ impl Compositor {
 
     // The mouse moved this far, right and down, in the pixels of the window the pointer is held for:
     // its app is told that alone. Said of no window that holds it, or with the pointer off it, it is
-    // nothing: an app is told how far the mouse moves only while it has the pointer
+    // nothing: how far the mouse moves with nobody holding it is worked out from where it is (pointer.rs)
     pub(super) fn pointer_moved(&mut self, x: f32, y: f32) {
         let held = self.views.iter().find(|view| self.held_for == Some(view.window.id) && self.pointed.is_some_and(|(on, ..)| on == view.window.id));
         let Some((surface, scale)) = held.and_then(|view| Some((view.shell.surface()?, view.scale))) else {
@@ -115,7 +115,7 @@ impl PointerConstraintsHandler for Compositor {
 }
 
 // Has the app locked the pointer on this surface? Asked to, or already told it is
-fn locks(surface: &WlSurface, pointer: &PointerHandle<Compositor>) -> bool {
+pub(super) fn locks(surface: &WlSurface, pointer: &PointerHandle<Compositor>) -> bool {
     with_pointer_constraint(surface, pointer, |lock| lock.is_some_and(|lock| matches!(*lock, PointerConstraint::Locked(_))))
 }
 

@@ -31,6 +31,7 @@ use x11rb::errors::ConnectionError;
 use x11rb::protocol::Event;
 use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask, Rotation, SetConfig};
+use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceClassData, ValuatorMode, XIEventMask};
 use x11rb::protocol::xkb::{
     self, ConnectionExt as _, EventType, MapPart, NKNDetail, SelectEventsAux, SelectEventsAuxNewKeyboardNotify,
 };
@@ -1025,6 +1026,30 @@ impl XApp {
     pub fn mouse(&self) -> [i32; 2] {
         let is = self.x.query_pointer(self.x.setup().roots[0].root).unwrap().reply().unwrap();
         [is.root_x.into(), is.root_y.into()]
+    }
+
+    // From now on it hears of the mouse wherever it is on the screen, and which of the devices of X it is each time
+    pub fn hears_of_the_mouse(&self) {
+        self.x.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        let mask = vec![XIEventMask::MOTION | XIEventMask::BUTTON_PRESS];
+        let of_all = xinput::EventMask { deviceid: xinput::Device::ALL_MASTER.into(), mask };
+        self.is_done(self.x.xinput_xi_select_events(self.x.setup().roots[0].root, &[of_all]));
+    }
+
+    // The next thing that the mouse does: whether a button goes down, where on the screen it is, and whether the device
+    // it comes from says where it is and not how far it moved, as a tablet does
+    pub fn mouse_does(&self) -> Option<(bool, [i32; 2], bool)> {
+        let (pressed, event) = std::iter::from_fn(|| self.told.recv_timeout(LONG).ok()).find_map(|event| match event {
+            Event::XinputMotion(event) => Some((false, event)),
+            Event::XinputButtonPress(event) => Some((true, event)),
+            _ => None,
+        })?;
+        let device = self.x.xinput_xi_query_device(event.sourceid).unwrap().reply().unwrap().infos.remove(0);
+        let is_absolute = device.classes.iter().any(|class| {
+            matches!(&class.data, DeviceClassData::Valuator(axis) if axis.number == 0 && axis.mode == ValuatorMode::ABSOLUTE)
+        });
+        // (in 65536ths of a pixel)
+        Some((pressed, [event.root_x >> 16, event.root_y >> 16], is_absolute))
     }
 
     // Ends the connection to the X server of whoever has that window, as X lets any app do to another

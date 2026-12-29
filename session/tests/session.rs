@@ -308,6 +308,29 @@ fn the_mouse_waits_for_gnome_to_be_shown() {
     assert!(until(Duration::from_secs(2), || app.mouse() == [340, 200]), "the shell is shown again");
 }
 
+// X has a device for where the mouse is and another for how far it moves, and its buttons are of the second. Chromium (up
+// to the 159 at least) takes the first for the pen of a tablet: what is drawn in a page with a button held is then a dot,
+// as it is the mouse that goes down and a pen that moves
+#[test]
+#[ignore = "needs Xwayland"]
+fn the_mouse_is_the_same_device_as_it_moves_and_as_its_button_goes_down() {
+    let session = Session::start(&PLAIN, &STAYS);
+    let mut viewer = session.viewer();
+    viewer.window();
+    let app = XApp::connect(session.display());
+    viewer.points_at([100, 100]);
+    assert!(until(LONG, || app.mouse() == [100, 100]), "the mouse does not get there");
+    app.hears_of_the_mouse();
+    viewer.points_at([110, 95]);
+    assert_eq!(app.mouse_does(), Some((false, [110, 95], false)));
+    viewer.presses(true);
+    assert_eq!(app.mouse_does(), Some((true, [110, 95], false)));
+    for at in [[120, 90], [150, 130], [90, 130]] {
+        viewer.points_at(at);
+        assert_eq!(app.mouse_does(), Some((false, at, false)), "with the button held");
+    }
+}
+
 // A shell that starts again reads it again, and is black for good if it finds the size of before there
 #[test]
 #[ignore = "needs Xwayland"]

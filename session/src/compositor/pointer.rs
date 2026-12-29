@@ -7,12 +7,13 @@
 // shows it (shapes.rs)
 use remote_protocol::{Button, Rect, ToDesktop, WindowId};
 use smithay::backend::input::{Axis, AxisSource, ButtonState};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{SurfaceAttributes, with_states};
 
 use super::Compositor;
+use super::capture::locks;
 
 // A notch of a wheel: what a browser says it is in pixels, and what an app is told it is
 const NOTCH_OF_BROWSER: f32 = 120.0;
@@ -37,8 +38,23 @@ impl Compositor {
         let event = MotionEvent { location: at.into(), serial: SERIAL_COUNTER.next_serial(), time: self.now() };
         // Every window is at the corner of a space of its own: a point of it is that point there
         let pointer = self.pointer.clone();
-        pointer.motion(self, on, &event);
+        let moved = on.as_ref().and_then(|(surface, _)| self.moved_on(surface, at.into()));
+        pointer.motion(self, on.clone(), &event);
+        if let Some(delta) = moved {
+            let utime = self.page.now().as_micros() as u64;
+            pointer.relative_motion(self, on, &RelativeMotionEvent { delta, delta_unaccel: delta, utime });
+        }
         pointer.frame(self);
+    }
+
+    // How far the pointer moves on that surface if it goes to `at`, which its app is told along with where it is, as any
+    // compositor does. For the X server the mouse is then the device that its buttons are of. Told only where it is, it has
+    // it come from another one, which Chromium takes for the pen of a tablet: a line drawn in a page was a dot.
+    // None if it was not on it: it did not move there. Nor while its app wants the pointer held: how far it moves is then
+    // told once it has it, and by the desktop (capture.rs)
+    fn moved_on(&self, surface: &WlSurface, at: Point<f64, Logical>) -> Option<Point<f64, Logical>> {
+        let is_on = self.pointer.current_focus().as_ref() == Some(surface);
+        (is_on && !locks(surface, &self.pointer)).then(|| at - self.pointer.current_location())
     }
 
     // Whether the pointer is on nothing, wherever the desktop has it: an app that starts may not be able to have it yet. It
