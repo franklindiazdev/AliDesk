@@ -344,8 +344,8 @@ mod tests {
     fn goes(page: &Page, queued: &mut Queued) -> Option<Encoding> {
         let mut window = Window::new(1);
         let (size, whole) = ([200, 200], Rect::whole([200, 200]));
-        for _ in 0..2 {
-            window.draw(size, whole, &vec![7; whole.bytes()], ByteOrder::Rgba, false);
+        for shade in [7, 8] {
+            window.draw(size, whole, &vec![shade; whole.bytes()], ByteOrder::Rgba, false);
             page.send_frame(&mut window);
             window.frame_shown(page.now());
         }

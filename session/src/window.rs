@@ -5,6 +5,8 @@
 // app goes on drawing only piles up here as one growing rectangle, which is sent when the desktop is
 // ready: a slow link gets fewer frames, each with more in it, and is never behind
 //
+// What an app says it drew is looked at here first: only the part that is not as it was is sent
+//
 // Most frames are sent with nothing lost. Not what moves: a big part of the window that changes again
 // and again travels as video (video.rs), which is many times smaller and not quite what the app drew.
 // So the window remembers which part of it the desktop only has that way, and sends it again, exact,
@@ -104,6 +106,9 @@ impl Window {
     // in `order`, with no gaps between rows. With `opaque` the fourth byte means nothing (the buffer has
     // no alpha) and every pixel is solid. A window that changes its size is drawn whole: if `rect` is
     // only a part, the rest is left transparent
+    // Only what is not as it was counts as changed. An app may say more than it drew: a browser, all of its
+    // window for a stroke in a page, and an X server, all of the screen. Sent whole and as video each time,
+    // that takes so long that what is drawn is seen well behind the pointer
     pub fn draw(&mut self, size: [u32; 2], rect: Rect, pixels: &[u8], order: ByteOrder, opaque: bool) {
         assert!(rect.fits_in(size) && pixels.len() == rect.bytes(), "the pixels of a rectangle of the window");
         if size != self.size {
@@ -115,23 +120,36 @@ impl Window {
         if row_bytes == 0 {
             return;
         }
-        for (row, drawn) in pixels.chunks_exact(row_bytes).enumerate() {
-            let start = ((rect.y as usize + row) * self.size[0] as usize + rect.x as usize) * 4;
+        let (columns, mut changed) = (rect.width as usize, Rect::default());
+        let mut as_kept = vec![0; row_bytes];
+        for (row, drawn) in (rect.y..).zip(pixels.chunks_exact(row_bytes)) {
             // Already as they are kept: whole rows at a time, which is what a big window needs
-            if order == ByteOrder::Rgba && !opaque {
-                self.pixels[start..start + row_bytes].copy_from_slice(drawn);
+            let drawn = if order == ByteOrder::Rgba && !opaque {
+                drawn
+            } else {
+                for (kept, drawn) in as_kept.chunks_exact_mut(4).zip(drawn.chunks_exact(4)) {
+                    let [red, blue] = match order {
+                        ByteOrder::Bgra => [drawn[2], drawn[0]],
+                        ByteOrder::Rgba => [drawn[0], drawn[2]],
+                    };
+                    kept.copy_from_slice(&[red, drawn[1], blue, if opaque { 255 } else { drawn[3] }]);
+                }
+                &as_kept
+            };
+            let start = (row as usize * self.size[0] as usize + rect.x as usize) * 4;
+            let kept = &mut self.pixels[start..start + row_bytes];
+            if kept == drawn {
                 continue;
             }
-            for (kept, drawn) in self.pixels[start..start + row_bytes].chunks_exact_mut(4).zip(drawn.chunks_exact(4)) {
-                let [red, blue] = match order {
-                    ByteOrder::Bgra => [drawn[2], drawn[0]],
-                    ByteOrder::Rgba => [drawn[0], drawn[2]],
-                };
-                kept.copy_from_slice(&[red, drawn[1], blue, if opaque { 255 } else { drawn[3] }]);
+            let is_other = |at: &usize| kept[at * 4..][..4] != drawn[at * 4..][..4];
+            let (first, last) = ((0..columns).find(is_other), (0..columns).rfind(is_other));
+            if let (Some(first), Some(last)) = (first, last) {
+                changed = changed.union(&Rect::new(rect.x + first as u32, row, (last - first + 1) as u32, 1));
             }
+            kept.copy_from_slice(drawn);
         }
-        self.unsent = self.unsent.union(&rect);
-        self.unpictured = self.unpictured.union(&rect);
+        self.unsent = self.unsent.union(&changed);
+        self.unpictured = self.unpictured.union(&changed);
     }
 
     // The app took its contents away: there is nothing to show until it draws again
@@ -360,6 +378,41 @@ mod tests {
         let frame = window.next_frame(START, None).unwrap();
         assert_eq!((frame.size, frame.rect), ([4, 3], rect));
         assert_eq!(frame.pixels().unwrap(), BLUE.repeat(2));
+    }
+
+    // A browser draws all of its window again for a stroke in a page, and an X server says it is all of the screen
+    #[test]
+    fn only_what_is_not_as_it_was_is_sent_whatever_the_app_says_it_drew() {
+        let whole = Rect::whole([4, 3]);
+        let with_blue = |at: &[usize]| {
+            let mut pixels = shm(12, RED);
+            at.iter().for_each(|at| pixels[at * 4..][..4].copy_from_slice(&shm(1, BLUE)));
+            pixels
+        };
+        let mut window = red_window();
+        window.draw([4, 3], whole, &shm(12, RED), Bgra, false);
+        assert_eq!(window.next_frame(START, None), None, "it is as it was");
+
+        // The second of the first row, and the third of the second one
+        window.draw([4, 3], whole, &with_blue(&[1, 6]), Bgra, false);
+        let frame = window.next_frame(START, None).unwrap();
+        assert_eq!(frame.rect, Rect::new(1, 0, 2, 2));
+        assert_eq!(frame.pixels().unwrap(), [BLUE, RED, RED, BLUE].concat());
+
+        // What was not sent yet stays so, though it is drawn again as it is now
+        window.draw([4, 3], whole, &with_blue(&[1, 6, 11]), Bgra, false);
+        window.draw([4, 3], whole, &with_blue(&[1, 6, 11]), Bgra, false);
+        window.frame_shown(START);
+        assert_eq!(window.next_frame(START, None).unwrap().rect, Rect::new(3, 2, 1, 1));
+
+        // From the graphics card, where the fourth byte may mean nothing, and in a part that is not at the corner
+        window.frame_shown(START);
+        let [red, green, blue, _] = RED;
+        let mut card = [red, green, blue, 7].repeat(4);
+        card[12..].copy_from_slice(&[1, 2, 3, 7]);
+        window.draw([4, 3], Rect::new(0, 1, 2, 2), &card, Rgba, true);
+        let frame = window.next_frame(START, None).unwrap();
+        assert_eq!((frame.rect, frame.pixels().unwrap()), (Rect::new(1, 2, 1, 1), vec![1, 2, 3, 255]));
     }
 
     #[test]
@@ -591,7 +644,7 @@ mod tests {
 
         // A line of text, a cursor that blinks: wide or tall, but not both
         for (at, rect) in [(30, Rect::new(0, 50, 300, 24)), (40, Rect::new(10, 0, 100, 200)), (50, Rect::new(100, 80, 2, 20))] {
-            window.draw(SIZE, rect, &[9; 4].repeat((rect.width * rect.height) as usize), Rgba, false);
+            window.draw(SIZE, rect, &[at as u8; 4].repeat((rect.width * rect.height) as usize), Rgba, false);
             let frame = window.next_frame(ms(at), Some(&video)).unwrap();
             assert_eq!((frame.rect, frame.pixels().is_ok()), (rect, true));
             window.frame_shown(ms(at + 5));
