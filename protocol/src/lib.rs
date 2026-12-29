@@ -183,8 +183,9 @@ pub enum ToDesktop {
 // From the desktop to the compositor
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToCompositor {
-    // The desktop has the last `Frame` of that window on screen: it is ready for the next one. Until
-    // then the compositor sends it no more frames of that window, so a slow link is never flooded
+    // The desktop has the last `Frame` of that window on screen, or has all of it and is sure to show it
+    // when it next draws: it is ready for the next one. Until then the compositor sends it no more
+    // frames of that window, so a slow link is never flooded
     FrameShown { window: WindowId },
     // The desktop can show frames that travel as video (`Encoding::Video`): its browser decodes it.
     // Until it says so it is sent none, and everything travels with nothing lost
@@ -585,9 +586,19 @@ impl Whole {
 // Is this message, as it arrived, a `Frame` that travels as video? Told without taking it in: its
 // picture can be given to a decoder at once, while the message waits its turn with the others
 pub fn is_video(message: &[u8]) -> bool {
-    // Where a frame says how it travels: after its number, its window, its size, its rectangle and its time
-    const ENCODING: usize = 1 + 4 * 7 + 8;
     message.first() == Some(&4) && message.get(ENCODING).is_some_and(|encoding| matches!(encoding, 2 | 3))
+}
+
+// Where a frame says how it travels: after its number, its window, its size, its rectangle and its time
+const ENCODING: usize = 1 + 4 * 7 + 8;
+
+// The window this message, as it arrived, is a `Frame` of with nothing lost, and how big that window is.
+// Told without taking it in, and without a look at its pixels: a desktop that has that window on screen,
+// that size, is sure to show it, and can say so already (`ToCompositor::FrameShown`)
+pub fn frame_of(message: &[u8]) -> Option<(WindowId, [u32; 2])> {
+    let exact = message.first() == Some(&4) && message.get(ENCODING).is_some_and(|encoding| matches!(encoding, 0 | 1));
+    let number = |at: usize| u32::from_le_bytes([message[at], message[at + 1], message[at + 2], message[at + 3]]);
+    exact.then(|| (number(1), [number(5), number(9)]))
 }
 
 // Is this message, as it arrived, a `Pointer`? Told without taking it in: of those waiting, only the
@@ -1685,6 +1696,22 @@ mod tests {
         assert!(!is_video(&ToDesktop::WindowTitle { window: 7, title: "a title long enough to reach where a frame says how it travels".to_owned() }.encode()));
         let video = ToDesktop::Frame(Frame::video(7, [640, 480], rect, true, vec![1, 2, 3], &stripes(rect))).encode();
         assert!(!is_video(&video[..37]) && !is_video(&[]));
+    }
+
+    #[test]
+    fn a_frame_with_nothing_lost_says_its_window_and_how_big_that_is_before_it_is_taken_in() {
+        let rect = Rect::new(2, 3, 16, 8);
+        // Compressed or as they are, the pixels are not looked at
+        assert_eq!(frame_of(&ToDesktop::Frame(Frame::new(7, [640, 480], rect, &stripes(rect))).encode()), Some((7, [640, 480])));
+        let raw = ToDesktop::Frame(Frame::new(9, [18, 11], rect, &noise(rect))).encode();
+        assert_eq!(frame_of(&raw), Some((9, [18, 11])));
+        // Not the frames of video, nor what is not a frame, nor what is cut short
+        for key in [true, false] {
+            assert_eq!(frame_of(&ToDesktop::Frame(Frame::video(7, [640, 480], rect, key, vec![1, 2, 3], &stripes(rect))).encode()), None);
+        }
+        assert_eq!(frame_of(&ToDesktop::WindowTitle { window: 7, title: "a title long enough to reach where a frame says how it travels".to_owned() }.encode()), None);
+        assert_eq!(frame_of(&raw[..37]), None);
+        assert_eq!(frame_of(&[]), None);
     }
 
     #[test]

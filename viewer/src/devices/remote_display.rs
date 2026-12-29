@@ -15,7 +15,9 @@
 // What an app asks to have done with its window (moved, maximized, minimized) is not heard: there is
 // nothing around the desktop to do it in.
 // What each two say to each other is in protocol/. A compositor sends a frame of a window
-// only after the last one was shown here, so frames arrive at the pace the desktop draws them.
+// only after the last one was answered here, so frames arrive at the pace the desktop draws them. A frame
+// is answered when it is shown, or as it arrives if it is sure to be shown and nothing else of its window
+// waits (`answered`): the next one is then not a frame of the desktop late.
 // What moves in a window arrives as video (H.264), if the browser decodes it: each of those frames
 // is a picture that the browser is given to decode (WebCodecs, in web/remote_display.js) and is shown
 // when it comes back as pixels. A browser that can't is sent none: everything arrives with nothing lost.
@@ -27,7 +29,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use eframe::egui;
-use remote_protocol::{Button, CLOSED_ENDED, CLOSED_FAILED, CLOSED_TAKEN, Clip, Encoding, Frame, Key, MAX_CLIPBOARD, MAX_PICTURE, Makes, PointerShape, Modifiers, Rect, ToCompositor, ToDesktop, VERSION, Whole, WindowId, h264_codec, is_video, version_of};
+use remote_protocol::{Button, CLOSED_ENDED, CLOSED_FAILED, CLOSED_TAKEN, Clip, Encoding, Frame, Key, MAX_CLIPBOARD, MAX_PICTURE, Makes, PointerShape, Modifiers, Rect, ToCompositor, ToDesktop, VERSION, Whole, WindowId, frame_of, h264_codec, is_video, version_of};
 
 // A window of a remote app, as the desktop knows it: the compositor it is of (the number this desktop
 // gave it, which no other ever has), and its number there
@@ -93,6 +95,10 @@ pub struct RemoteDisplay {
 // the video of their windows: each thing with the number of its compositor, in the order it came. All
 // of them leave it in the same place
 type Incoming = Rc<RefCell<Vec<(usize, Event)>>>;
+
+// The windows of a compositor that have something on screen, and how big each is, in pixels: what its
+// connection looks at to answer a frame as it arrives (`answered`). It has this too
+type Shown = Rc<RefCell<Vec<(WindowId, [u32; 2])>>>;
 
 // What the browser says that is not of one connection
 enum Said {
@@ -174,6 +180,7 @@ struct Compositor {
     pointer: Pointer,                      // where the pointer is: on which window, and where in it
     buttons: Vec<Button>,                  // the buttons of the mouse that are down
     pointer_held: Option<WindowId>,        // the window the pointer is held for (`ToCompositor::PointerHeld`)
+    shown: Shown,                          // what its windows have on screen, as of the last thing taken in
     held: Modifiers,                       // which of Shift, Ctrl and the like are held
     // Nobody holds the Ctrl of `held`: it was put down for the wheel (`zoom`), until then, by egui's clock
     zooms_until: Option<f64>,
@@ -222,6 +229,9 @@ pub struct RemoteWindow {
 enum Event {
     Connected,
     Message(Vec<u8>),
+    // A message that is a frame with nothing lost, which its compositor was told is shown as it arrived
+    // (`answered`): it is told nothing more of it
+    Answered(Vec<u8>),
     // Lost, or could not be made: the browser tries again on its own, unless the code it was closed with
     // says the desktop is over
     Disconnected { code: u16 },
@@ -274,7 +284,8 @@ impl RemoteDisplay {
     }
 
     // In the place of `update` while the page is hidden (another tab is in front). What the compositors bring
-    // waits until it is seen: told its frames were shown, a compositor would go on sending them for nobody.
+    // waits until it is seen: told its frames were shown, a compositor would go on sending them for nobody
+    // (it is told so of one, the first of a window to arrive: `answered`).
     // Only that the desktop is over is known at once. And nothing is held any more: whatever was as the page
     // was hidden, its going up is not heard here, and another page may have the desktop by then
     pub fn update_unseen(&mut self) {
@@ -727,6 +738,7 @@ impl Compositor {
             pointer: Pointer::default(),
             buttons: Vec::new(),
             pointer_held: None,
+            shown: Shown::default(),
             held: Modifiers::default(),
             zooms_until: None,
             desktop: None,
@@ -995,7 +1007,7 @@ impl Compositor {
             }
         };
         let (tell_connected, tell_disconnected) = (tell(), tell());
-        let (incoming, egui, pictures) = (incoming.clone(), ctx.clone(), self.pictures.clone());
+        let (incoming, egui, pictures, shown) = (incoming.clone(), ctx.clone(), self.pictures.clone(), self.shown.clone());
         let whole: Rc<RefCell<Whole>> = Rc::default();
         // Nothing is left for a connection of a message the one before it was cut in the middle of
         let anew = whole.clone();
@@ -1003,6 +1015,7 @@ impl Compositor {
             // What arrived first, and only then where it is left: taking it in calls the browser,
             // which must find nothing of this held if it ever calls back at once
             let Some(event) = arrives(&mut whole.borrow_mut(), number, bytes, &pictures) else { return };
+            let event = answered(&incoming, &shown, number, event);
             leave(&mut incoming.borrow_mut(), number, event);
             egui.request_repaint();
         };
@@ -1023,7 +1036,16 @@ impl Compositor {
         self.connection = Some(js::Connection::open(self.number, &address));
     }
 
+    // Takes in what its connection brought, or what the browser said of its video. What its windows have on
+    // screen after it is noted for the frames that arrive from then on (`answered`)
     fn handle(&mut self, ctx: &egui::Context, event: Event) {
+        self.take(ctx, event);
+        let shown = self.windows.iter().filter_map(|window| Some((window.id.window, window.texture.as_ref()?.size().map(|side| side as u32))));
+        self.shown.replace(shown.collect());
+    }
+
+    fn take(&mut self, ctx: &egui::Context, event: Event) {
+        let answered = matches!(event, Event::Answered(_));
         match event {
             // A connection starts with no windows: the compositor says which there are. And it knows
             // of none in use, nor of the desktop
@@ -1062,7 +1084,8 @@ impl Compositor {
             }
             Event::Video { picture, frame } => self.video(frame, picture),
             Event::OtherVersion => {}
-            Event::Message(bytes) => match ToDesktop::decode(&bytes) {
+            Event::Message(bytes) | Event::Answered(bytes) => match ToDesktop::decode(&bytes) {
+                Ok(ToDesktop::Frame(frame)) => self.frame(ctx, frame, answered),
                 Ok(message) => self.receive(ctx, message),
                 Err(error) => js::remote_display_warn(&format!("The remote compositor {} sent something that is not a message: {error}", self.number)),
             },
@@ -1109,24 +1132,7 @@ impl Compositor {
             // The desktop fills the page: it has no title bar here, nor anywhere to be moved to
             ToDesktop::WindowTitle { .. } | ToDesktop::WindowTitleBar { .. } | ToDesktop::WindowMoving { .. } => {}
             ToDesktop::WindowResizing { .. } | ToDesktop::WindowMaximize { .. } | ToDesktop::WindowMinimize { .. } => {}
-            ToDesktop::Frame(frame) => {
-                let id = frame.window;
-                let Some(window) = self.window(id) else {
-                    return self.lose(id, "this desktop has no such window");
-                };
-                // A picture it was still waiting for is of a frame before this one: not to be shown
-                window.decoding = None;
-                if let Encoding::Video { .. } = frame.encoding {
-                    let picture = give(self.number, &frame, &self.pictures);
-                    return self.video(frame, picture);
-                }
-                match window.draw(ctx, &frame) {
-                    // Shown from the next frame of the desktop on, which this one asked for: the
-                    // compositor can send what the app drew meanwhile
-                    Ok(()) => self.send(ToCompositor::FrameShown { window: id }),
-                    Err(problem) => self.lose(id, &problem),
-                }
-            }
+            ToDesktop::Frame(frame) => self.frame(ctx, frame, false),
             // Those come on the connections for sound (remote_sound.rs) and for the camera
             // (remote_camera.rs): on this one they mean nothing
             ToDesktop::Sound { .. } | ToDesktop::MicrophoneWanted { .. } | ToDesktop::CameraWanted { .. } => {}
@@ -1141,6 +1147,37 @@ impl Compositor {
                 }
                 self.shape = Some((shape, self.pointer_pictures.get()));
             }
+        }
+    }
+
+    // A frame of a window is taken in. `answered`: its compositor was told it is shown as it arrived
+    // (`answered`), and is told nothing more of it, as what it hears next it takes for the answer to
+    // its next frame. That goes for one that can't be shown after all, which only a frame that is not as it
+    // says is, or one of a window that closed. Then the compositor takes the window for what it is not: it
+    // is left with nothing, so that the next frame of it, a part, can't be shown either and is said
+    // lost, and the compositor sends it whole
+    fn frame(&mut self, ctx: &egui::Context, frame: Frame, answered: bool) {
+        let id = frame.window;
+        let Some(window) = self.window(id) else {
+            let problem = "this desktop has no such window";
+            return if answered { self.warn(id, problem) } else { self.lose(id, problem) };
+        };
+        // A picture it was still waiting for is of a frame before this one: not to be shown
+        window.decoding = None;
+        if let Encoding::Video { .. } = frame.encoding {
+            let picture = give(self.number, &frame, &self.pictures);
+            return self.video(frame, picture);
+        }
+        match window.draw(ctx, &frame) {
+            Ok(()) if answered => {}
+            // Shown from the next frame of the desktop on, which this one asked for: the
+            // compositor can send what the app drew meanwhile
+            Ok(()) => self.send(ToCompositor::FrameShown { window: id }),
+            Err(problem) if answered => {
+                window.texture = None;
+                self.warn(id, &problem);
+            }
+            Err(problem) => self.lose(id, &problem),
         }
     }
 
@@ -1169,8 +1206,13 @@ impl Compositor {
     // last one is answered, and would wait for this one forever. It sends that part again: of video, as
     // a new video; with nothing lost, the whole window, if it can be shown at all
     fn lose(&mut self, window: WindowId, problem: &str) {
-        js::remote_display_warn(&format!("A frame of the window {window} of the remote compositor {} can't be shown: {problem}", self.number));
+        self.warn(window, problem);
         self.send(ToCompositor::FrameLost { window });
+    }
+
+    // Says so where whoever looks into it will see it: the console of the browser
+    fn warn(&self, window: WindowId, problem: &str) {
+        js::remote_display_warn(&format!("A frame of the window {window} of the remote compositor {} can't be shown: {problem}", self.number));
     }
 
     fn window(&mut self, id: WindowId) -> Option<&mut RemoteWindow> {
@@ -1204,6 +1246,37 @@ fn leave(incoming: &mut Vec<(usize, Event)>, compositor: usize, event: Event) {
         incoming.retain(|(from, waiting)| *from != compositor || !is_pointer(waiting));
     }
     incoming.push((compositor, event));
+}
+
+// A frame with nothing lost that arrives from the compositor with that number is answered there and then, if
+// it is sure to be shown: its window has something on screen, that size (`shown`), so a part of it has where
+// to go, and all of it is no bigger than the browser draws. It is left to be taken in as one that is told
+// nothing more (`Event::Answered`).
+// A compositor sends the next frame of a window when the last one is answered. Answered only when the desktop
+// drew, it sent it right then, with what the app had drawn until that moment, and that frame waited here
+// for the desktop to draw again: all that is seen was a frame of the desktop older than it had to be. Answered
+// as it arrives, the next one leaves when the app draws, and waits here only what is left until the desktop does
+// (measured on one machine: a frame waited here 17 ms, and 7 this way; from the mouse being somewhere to the page
+// having what an app drew there, 47 ms and 36).
+// Not with another frame of that window still to be taken in: that one is answered when it is shown, as they all
+// were. So a desktop that draws slowly, or not at all (a hidden page takes nothing in), has no more than two frames
+// of a window waiting, and its compositor sends at the pace it draws, as before. Nor with a connection that
+// ended or started still to be taken in: what was on screen says nothing of what the next one brings
+fn answered(incoming: &Incoming, shown: &Shown, compositor: usize, event: Event) -> Event {
+    let Event::Message(bytes) = event else { return event };
+    let Some((window, size)) = frame_of(&bytes) else { return Event::Message(bytes) };
+    let before = |waiting: &Event| match waiting {
+        Event::Message(bytes) | Event::Answered(bytes) => frame_of(bytes).is_some_and(|(of, _)| of == window),
+        Event::Video { frame, .. } => frame.window == window,
+        Event::Connected | Event::Disconnected { .. } => true,
+        _ => false,
+    };
+    let waits = incoming.borrow().iter().any(|(from, waiting)| *from == compositor && before(waiting));
+    if waits || !shown.borrow().contains(&(window, size)) {
+        return Event::Message(bytes);
+    }
+    js::remote_display_send(compositor as u32, &ToCompositor::FrameShown { window }.encode());
+    Event::Answered(bytes)
 }
 
 // What a binary frame of the connection of that compositor brings to be taken in. None: a part of a message of which
@@ -2008,6 +2081,196 @@ mod tests {
         assert!(asked().0.is_empty() && sent().is_empty());
         display.handle(&ctx, event);
         assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+    }
+
+    // A message of that compositor arrives: answered already or not (`answered`), it is left with what waits
+    // to be taken in
+    fn comes(display: &Compositor, waiting: &Incoming, message: ToDesktop) {
+        let event = arrived(display.number, message.encode(), &display.pictures);
+        let event = answered(waiting, &display.shown, display.number, event);
+        leave(&mut waiting.borrow_mut(), display.number, event);
+    }
+
+    // The desktop draws: what waits is taken in
+    fn takes_in(display: &mut Compositor, ctx: &egui::Context, waiting: &Incoming) {
+        for (_, event) in waiting.take() {
+            display.handle(ctx, event);
+        }
+    }
+
+    // The pixels put in a texture since the last time this was asked: where in it they go, and how many
+    // they are each way
+    fn drawn(ctx: &egui::Context) -> Vec<(Option<[usize; 2]>, [usize; 2])> {
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let drawn = delta.set.values().flatten().map(|part| (part.pos, part.image.size())).collect();
+        delta.clear();
+        drawn
+    }
+
+    #[test]
+    fn a_frame_its_window_is_sure_to_show_is_answered_as_it_arrives() {
+        let (mut display, ctx) = with_a_window();
+        let waiting = Incoming::default();
+        drawn(&ctx);
+
+        // A part of the window as it is on screen. Its compositor is told before the desktop draws again:
+        // what the app drew meanwhile is on its way by then, and is not a whole frame of the desktop late
+        comes(&display, &waiting, frame(3, [40, 30], Rect::new(10, 5, 8, 8)));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        assert_eq!(drawn(&ctx), []);
+
+        // Taken in, it is shown, and nothing more is said of it: a frame has one answer
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(drawn(&ctx), [(Some([10, 5]), [8, 8])]);
+        assert_eq!(sent(), []);
+
+        // So is all of the window, the size it is
+        comes(&display, &waiting, frame(3, [40, 30], Rect::whole([40, 30])));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(drawn(&ctx), [(Some([0, 0]), [40, 30])]);
+        assert_eq!(sent(), []);
+    }
+
+    #[test]
+    fn of_the_frames_of_a_window_that_wait_only_the_first_was_answered_as_it_arrived() {
+        let (mut display, ctx) = with_a_window();
+        receive(&mut display, &ctx, ToDesktop::PopupOpened { window: 4, over: 3, x: 0, y: 0 });
+        receive(&mut display, &ctx, frame(4, [20, 10], Rect::whole([20, 10])));
+        let (waiting, part) = (Incoming::default(), Rect::new(10, 5, 8, 8));
+        sent();
+
+        // A desktop that draws less often than the frames come: its compositor waits for the answer to the
+        // second, as it did for each, and what the app draws until then goes in one frame. No more than
+        // that is ever kept here
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+
+        // A frame of another window is the first of its own. And what waits of another compositor is of
+        // none of the windows of this one, whatever number it knows it by
+        comes(&display, &waiting, frame(4, [20, 10], Rect::new(0, 0, 4, 4)));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 4 }]);
+        waiting.take();
+        leave(&mut waiting.borrow_mut(), 1, Event::Message(frame(3, [40, 30], part).encode()));
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        waiting.borrow_mut().remove(0);
+
+        // The one behind it is answered when it is shown, and the next to arrive is the first again
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        assert_eq!(sent(), []);
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+    }
+
+    #[test]
+    fn a_frame_its_window_may_not_show_is_answered_when_it_is_taken_in() {
+        let (mut display, ctx) = with_a_window();
+        receive(&mut display, &ctx, opened(5, "Editor"));
+        let (waiting, part) = (Incoming::default(), Rect::new(10, 5, 8, 8));
+        sent();
+
+        // The first of a window, which may be bigger than the browser draws. A part of a window that is
+        // another size here. One of a window that is not there. What comes of each is known only then
+        comes(&display, &waiting, frame(5, [40, 30], Rect::whole([40, 30])));
+        comes(&display, &waiting, frame(3, [64, 48], part));
+        comes(&display, &waiting, frame(9, [40, 30], Rect::whole([40, 30])));
+        assert_eq!(sent(), []);
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 5 }, ToCompositor::FrameLost { window: 3 }, ToCompositor::FrameLost { window: 9 }]);
+
+        // One that travels as video, which is shown when its picture is decoded. Nor one behind it
+        comes(&display, &waiting, video(part, &FIRST_PICTURE));
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        assert_eq!(sent(), []);
+        waiting.take();
+
+        // One of a window that closed
+        receive(&mut display, &ctx, ToDesktop::WindowClosed { window: 5 });
+        comes(&display, &waiting, frame(5, [40, 30], part));
+        assert_eq!(sent(), []);
+        waiting.take();
+
+        // And what a window had on screen says nothing of what the next connection brings: not with that
+        // one still to be taken in, nor after
+        for event in [LOST, Event::Connected] {
+            leave(&mut waiting.borrow_mut(), 0, event);
+        }
+        comes(&display, &waiting, opened(3, "Calculator"));
+        comes(&display, &waiting, frame(3, [40, 30], Rect::whole([40, 30])));
+        assert_eq!(sent(), []);
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        display.handle(&ctx, LOST);
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        assert_eq!(sent(), []);
+    }
+
+    #[test]
+    fn a_frame_answered_as_it_arrived_that_can_not_be_shown_leaves_its_window_to_be_sent_whole() {
+        let (mut display, ctx) = with_a_window();
+        let (waiting, part) = (Incoming::default(), Rect::new(10, 5, 8, 8));
+
+        // Pixels that are not the ones of its rectangle: nothing says so until they are looked at
+        let broken = Frame { encoding: Encoding::Lz4, data: vec![1, 2, 3], ..Frame::new(3, [40, 30], part, &[0; 256]) };
+        comes(&display, &waiting, ToDesktop::Frame(broken));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+
+        // Its compositor has the answer to that frame: one more would be taken for the answer to the next.
+        // The window is left with nothing instead
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(sent(), []);
+        assert!(display.windows()[0].contents().is_none());
+
+        // So the next frame, a part, is not answered until it is taken in, can't be shown either and is
+        // said lost: the compositor sends the whole window, and it is as its app drew it again
+        comes(&display, &waiting, frame(3, [40, 30], part));
+        assert_eq!(sent(), []);
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(sent(), [ToCompositor::FrameLost { window: 3 }]);
+        comes(&display, &waiting, frame(3, [40, 30], Rect::whole([40, 30])));
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        assert_eq!(display.windows()[0].contents().map(|(_, size)| size), Some([40, 30]));
+    }
+
+    #[test]
+    fn nothing_more_is_said_of_a_frame_answered_as_it_arrived_whose_window_is_gone_by_then() {
+        let (mut display, ctx) = with_a_window();
+        let waiting = Incoming::default();
+        // The window closes, which the desktop has not taken in when a frame of it arrives
+        comes(&display, &waiting, ToDesktop::WindowClosed { window: 3 });
+        comes(&display, &waiting, frame(3, [40, 30], Rect::new(10, 5, 8, 8)));
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        takes_in(&mut display, &ctx, &waiting);
+        assert_eq!(sent(), []);
+        assert!(display.windows().is_empty());
+    }
+
+    #[test]
+    fn a_hidden_page_is_sent_one_frame_more_of_a_window_and_no_other() {
+        let (mut display, ctx) = shown();
+        let arrives = |display: &RemoteDisplay| {
+            let event = Event::Message(frame(3, [40, 30], Rect::new(10, 5, 8, 8)).encode());
+            let event = answered(&display.incoming, &display.compositors[0].shown, 0, event);
+            leave(&mut display.incoming.borrow_mut(), 0, event);
+        };
+
+        // Nothing is taken in while nobody sees the page: the first frame that arrives is answered, and its
+        // compositor sends one more, which is not. It waits for that answer for as long as the page is hidden
+        arrives(&display);
+        display.update_unseen();
+        arrives(&display);
+        display.update_unseen();
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+
+        // Seen again, both are shown, and the one that was not answered is
+        display.update(&ctx);
+        assert_eq!(sent(), [ToCompositor::FrameShown { window: 3 }]);
+        assert!(display.incoming.borrow().is_empty());
     }
 
     #[test]
