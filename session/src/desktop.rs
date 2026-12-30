@@ -471,13 +471,15 @@ async fn given_up(waiting: &Waiting, heard: &AtomicBool, took: &AtomicBool, ping
     }
 }
 
-// What is left of the message that was being written, or the beginning of the next one queued. None: there is none, and
-// will be no more
-async fn next_part(parts: &mut Parts, queued: &mut Queued) -> Option<Vec<u8>> {
+// What is left of the message that was being written, or the beginning of the next one queued, which `begins` is told
+// of. None: there is none, and will be no more
+async fn next_part(parts: &mut Parts, queued: &mut Queued, begins: impl Fn(&[u8])) -> Option<Vec<u8>> {
     if let Some(part) = parts.next() {
         return Some(part);
     }
-    *parts = Parts::of(queued.recv().await?);
+    let message = queued.recv().await?;
+    begins(&message);
+    *parts = Parts::of(message);
     parts.next()
 }
 
@@ -570,6 +572,14 @@ async fn serve(
     // can't be written. With a ping when it is time for one, whatever else is said: see `PING_EVERY`. True if it
     // was closed from here, with the code that says why
     let closed_here = AtomicBool::new(false);
+    // The pictures that one who watches was sent, or is being, and has not said to have seen. As more are made for them
+    // each time that they say it, who said it of what is still queued would have more and more kept here
+    let unseen = AtomicUsize::new(0);
+    let begins = |message: &[u8]| {
+        if matches!(kind, Kind::Watch(_)) && ToWatcher::is_picture(message) {
+            unseen.fetch_add(1, Ordering::Relaxed);
+        }
+    };
     let write = async {
         let mut parts = Parts::default(); // of the message that is being written
         let mut said = tokio::time::Instant::now(); // the last thing its page hears
@@ -581,7 +591,7 @@ async fn serve(
                 biased;
                 code = ended(&mut end) => break Some(code),
                 _ = ping.notified() => Message::Ping(Default::default()),
-                part = next_part(&mut parts, &mut queued) => match part {
+                part = next_part(&mut parts, &mut queued, begins) => match part {
                     Some(part) => Message::Binary(part.into()),
                     None => break Some(CLOSED_TAKEN),
                 },
@@ -617,6 +627,12 @@ async fn serve(
                     eprintln!("Who watches the desktop said what is not for them to say: closing their connection");
                     break;
                 }
+                // (only here is it taken from)
+                if unseen.load(Ordering::Relaxed) == 0 {
+                    eprintln!("Who watches the desktop said to have seen more than they were sent: closing it");
+                    break;
+                }
+                unseen.fetch_sub(1, Ordering::Relaxed);
                 if events.send(FromDesktop::Shown { desktop }).is_err() {
                     break; // the compositor is gone
                 }
@@ -818,31 +834,83 @@ mod tests {
         tokio_tungstenite::client_async(at, stream).await.unwrap().0
     }
 
+    // Who it is of those that connected, and where what they are told is left
+    fn who_came(session: &mut Session) -> (DesktopId, Kind, ToDesktopQueue) {
+        let Some(FromDesktop::Connected { desktop, queue, kind, opener }) = hear(&mut session.heard, 1).pop() else {
+            panic!("nobody came")
+        };
+        assert_eq!(opener, Opener::default());
+        (desktop, kind, queue)
+    }
+
+    fn picture(bytes: usize) -> Vec<u8> {
+        ToWatcher::Picture { key: false, data: vec![7; bytes] }.encode()
+    }
+
+    async fn says_shown(watcher: &mut Connection, times: usize) {
+        for _ in 0..times {
+            // (it may be closed before all of them have left)
+            let _ = watcher.send(Message::Binary(SHOWN.to_vec().into())).await;
+        }
+    }
+
     #[test]
     fn who_watches_is_told_by_the_address() {
         let mut session = listening("watch");
         let browser = client();
-        let mut watcher = browser.block_on(async {
-            let mut watcher = watches(&session.socket).await;
-            for _ in 0..2 {
-                watcher.send(Message::Binary(SHOWN.to_vec().into())).await.unwrap();
+        let mut watcher = browser.block_on(watches(&session.socket));
+        let (desktop, kind, queue) = who_came(&mut session);
+        assert_eq!(kind, Kind::Watch(Wanted { bits: 150_000, pictures: 5, width: 640 }));
+        // One that travels in parts is one all the same
+        let begins = ToWatcher::Video { codec: "avc1.64001F".to_owned(), width: 640, height: 360 }.encode();
+        let pictures = [picture(9), picture(300_000)];
+        for message in [&begins, &pictures[0], &pictures[1]] {
+            queue.send(message.clone()).unwrap();
+        }
+        browser.block_on(async {
+            let mut told = Vec::new();
+            let mut whole = remote_protocol::Whole::default();
+            while told.len() < 3 {
+                told.extend(whole.with(watcher.next().await.unwrap().unwrap().into_data().to_vec()));
             }
-            watcher
+            assert!(told == [&begins[..], &pictures[0], &pictures[1]]);
+            says_shown(&mut watcher, 2).await;
         });
-        let heard = hear(&mut session.heard, 3);
-        let [
-            FromDesktop::Connected { desktop, queue, kind, opener },
-            FromDesktop::Shown { desktop: first },
-            FromDesktop::Shown { desktop: second },
-        ] = &heard[..]
-        else {
-            panic!("not one who watches, and what it was shown");
-        };
-        assert_eq!(*kind, Kind::Watch(Wanted { bits: 150_000, pictures: 5, width: 640 }));
-        assert!(first == desktop && second == desktop && *opener == Opener::default());
-        queue.send(vec![7, 7]).unwrap();
-        let told = browser.block_on(watcher.next()).unwrap().unwrap();
-        assert_eq!(told.into_data().to_vec(), [7, 7]);
+        let heard = hear(&mut session.heard, 2);
+        let is_of = |of: &FromDesktop| matches!(of, FromDesktop::Shown { desktop: whose } if *whose == desktop);
+        assert!(heard.len() == 2 && heard.iter().all(is_of));
+        // There is no other that they could have seen
+        browser.block_on(says_shown(&mut watcher, 1));
+        assert!(matches!(hear(&mut session.heard, 1)[..], [FromDesktop::Disconnected { .. }]));
+    }
+
+    // More would be made for them each time that they say it, and all of it kept until they took it
+    #[test]
+    fn who_takes_nothing_can_not_say_that_they_saw_it() {
+        let mut session = listening("watch-takes-nothing");
+        let browser = client();
+        let mut watcher = browser.block_on(watches(&session.socket));
+        let (_, _, queue) = who_came(&mut session);
+        // (none of them fits in what the system keeps of a connection)
+        for _ in 0..8 {
+            queue.send(picture(1 << 20)).unwrap();
+        }
+        browser.block_on(says_shown(&mut watcher, 8));
+        let heard = hear(&mut session.heard, 2);
+        assert!(matches!(heard[..], [FromDesktop::Shown { .. }, FromDesktop::Disconnected { .. }]));
+        assert!(until_closed(&queue), "it is still written to");
+    }
+
+    // Whether nothing more can be left there, once its connection is gone
+    fn until_closed(queue: &ToDesktopQueue) -> bool {
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(5) {
+            if queue.send(Vec::new()).is_err() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
     }
 
     // It would have the desktop if it could be a page by saying so
@@ -886,7 +954,9 @@ mod tests {
     #[test]
     fn who_watches_can_say_nothing_else() {
         let types = ToCompositor::Text { text: "rm".to_owned() }.encode();
-        for said in [types, ToCompositor::ShowsVideo.encode(), vec![0, 0], Vec::new(), vec![0; 1 << 20]] {
+        // (nor that they saw a picture, with none sent to them)
+        let others = [SHOWN.to_vec(), vec![0, 0], Vec::new(), vec![0; 1 << 20]];
+        for said in [types, ToCompositor::ShowsVideo.encode()].into_iter().chain(others) {
             let mut session = listening("watch-says");
             let browser = client();
             let mut watcher = browser.block_on(async {

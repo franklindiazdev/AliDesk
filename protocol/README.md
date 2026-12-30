@@ -113,11 +113,12 @@ up. The id tells the pages of one user apart and gives no right; only its first 
 Who only watches the desktop from another browser, with no control of it, is no desktop to the compositor: they connect
 at an address of their own, `WATCH_PATH`, with no subprotocol, and what they are told is another set of messages,
 `ToWatcher`: `Video` (how to decode what comes, and its size), `Picture` (the next one, in H.264) and `StillHere`. All
-that they say is `SHOWN`, for each picture, and a connection that says anything else is closed. How the video is to be is
-in the address (`?bitrate=N&fps=N&width=N`, within `WATCH_BITS`, `WATCH_PICTURES` and `WATCH_WIDTH`). A compositor from
-before there was this takes any WebSocket for a desktop, so the service asks for that address with no WebSocket first:
-204 is that it can be watched. The desktop is told how many watch it (`Watched`). The page that shows it is of the service
-([`view.js`](../service/src/pages/view.js)), and reads those messages itself.
+that they say is `SHOWN`, for each picture, and a connection that says anything else, or that of more pictures than it
+was sent, is closed. How the video is to be is in the address (`?bitrate=N&fps=N&width=N`, within `WATCH_BITS`,
+`WATCH_PICTURES` and `WATCH_WIDTH`). A compositor from before there was this takes any WebSocket for a desktop, so the
+service asks for that address with no WebSocket first: 204 is that it can be watched. The desktop is told how many watch
+it (`Watched`). The page that shows it is of the service ([`view.js`](../service/src/pages/view.js)), and reads those
+messages itself.
 
 Nor is a message what keeps a connection from going silent. What carries it across a network (a
 tunnel, a proxy) cuts a WebSocket that has said nothing for a while, so the compositor sends a

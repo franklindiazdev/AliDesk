@@ -214,7 +214,7 @@ pub enum ToWatcher {
 }
 
 // All that a watcher says, once for each `Picture` that it has shown. Whatever else it says is not heard, and ends its
-// connection
+// connection; and so does saying it of more than it was sent
 pub const SHOWN: [u8; 1] = [0];
 
 // What a watcher asks for as it connects, by a WebSocket too, but at this address and not by a subprotocol. A
@@ -959,6 +959,11 @@ impl ToWatcher {
         reader.end()?;
         Ok(message)
     }
+
+    // Whether that is a `Picture`, as `encode` gives it: what a watcher is to say `SHOWN` of
+    pub fn is_picture(message: &[u8]) -> bool {
+        message.first() == Some(&1)
+    }
 }
 
 impl ToCompositor {
@@ -1573,6 +1578,7 @@ mod tests {
         ];
         for message in told {
             let bytes = message.encode();
+            assert_eq!(ToWatcher::is_picture(&bytes), matches!(message, ToWatcher::Picture { .. }));
             assert_eq!(ToWatcher::decode(&bytes), Ok(message));
             // Neither cut nor with something else after it, nor taken for a part of a long one
             assert!(ToWatcher::decode(&bytes[..bytes.len() - 1]).is_err());
