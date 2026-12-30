@@ -1,12 +1,21 @@
 # AliDesk
 
-The whole desktop of a Linux machine, used from a browser with nothing to install in it: its picture, at the
-size of the tab, the mouse and the keyboard, the sound and the microphone, one clipboard (text and pictures), the
-webcam, and files: the ones dropped on the page go up to it, and the ones copied to a folder of it are downloaded.
+AliDesk is a complete virtual remote desktop for a Linux machine, used from a browser. It has advanced features that
+other remote desktops, such as VNC, do not have:
 
-A service of the machine, at one https address, asks for the Linux user and the password, opens the desktop of that
-user, and passes to the browser what is seen and heard in it. The desktop goes on when the browser is closed, and is
-the same one at the next login.
+- Low latency for the mouse and the keyboard.
+- Sound: what the remote desktop plays is heard in the browser.
+- Your own microphone and webcam can be used in the remote desktop.
+- An advanced shared clipboard, for text and pictures.
+- File transfer in both directions: the files that are dragged to the page are uploaded to the machine, and the ones
+  that are copied to `~/CLIENT` are downloaded to your computer automatically, for a very smooth experience.
+
+A service that runs on the machine, at an HTTPS address, asks for the Linux user and password, or takes
+[a link that is good only once](#with-no-password), which is made with a command. It opens the desktop of that user, and
+sends to the browser all that is seen and heard in it. The desktop stays active even after the browser is closed: at the
+next login, the user finds everything as it was.
+
+![AliDesk in a browser tab: the login, the mouse and the keyboard, the sound, the webcam and the microphone, the shared clipboard, files uploaded and downloaded, and going back to the same desktop with a one-time link](docs/alidesk.gif)
 
 The desktop is XFCE or GNOME, which is chosen at the login. There is no package yet: a script installs AliDesk in a
 virtual machine, of any of the systems it is for, and that is how it is tried.
