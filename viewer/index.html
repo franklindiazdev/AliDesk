@@ -224,6 +224,11 @@
             margin: 0 0 8px;
             overflow-wrap: anywhere;
         }
+        /* It says something and goes: what is under it is still there for the mouse */
+        #watched {
+            text-align: center;
+            pointer-events: none;
+        }
         .device button {
             padding: 4px 14px;
             border: 0;
@@ -250,9 +255,11 @@
     <!-- Files are being dragged over the page, and the desktop takes them (web/remote_files.js) -->
     <div id="drop_here" hidden>Drop to upload to ~/upload</div>
 
-    <!-- An app wants the microphone or the webcam of who is here, and the browser does not give it: why, and what can be
-         done, is put in by web/remote_display.js (`remote_display_lacks`) -->
     <div id="devices">
+        <!-- Others see this desktop from their browsers (web/remote_display.js, `remote_display_watched`) -->
+        <div id="watched" class="device" role="status" hidden></div>
+        <!-- An app wants the microphone or the webcam of who is here, and the browser does not give it: why, and what
+             can be done, is put in by web/remote_display.js (`remote_display_lacks`) -->
         <div id="no_microphone" class="device" role="status" hidden>
             <p>A program of the desktop is recording, but it only hears silence: <span></span></p>
             <button type="button">Try again</button>

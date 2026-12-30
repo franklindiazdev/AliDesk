@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use eframe::egui;
-use remote_protocol::{Button, CLOSED_ENDED, CLOSED_FAILED, CLOSED_TAKEN, Clip, Encoding, Frame, Key, MAX_CLIPBOARD, MAX_PICTURE, Makes, PointerShape, Modifiers, Rect, ToCompositor, ToDesktop, VERSION, Whole, WindowId, frame_of, h264_codec, is_of_files, is_video, version_of};
+use remote_protocol::{Button, CLOSED_ENDED, CLOSED_FAILED, CLOSED_TAKEN, Clip, Encoding, Frame, Key, MAX_CLIPBOARD, MAX_PICTURE, Makes, PointerShape, Modifiers, Rect, ToCompositor, ToDesktop, VERSION, Whole, WindowId, frame_of, h264_codec, is_for_the_browser, is_video, version_of};
 
 // A window of a remote app, as the desktop knows it: the compositor it is of (the number this desktop
 // gave it, which no other ever has), and its number there
@@ -1140,6 +1140,7 @@ impl Compositor {
             ToDesktop::StillHere => {}
             // The browser was told already (`arrives`)
             ToDesktop::TakesFiles | ToDesktop::File { .. } | ToDesktop::FileNotTaken { .. } => {}
+            ToDesktop::Watched { .. } => {}
             // A remote app copied: the browser's clipboard takes it, if the browser lets it (it says
             // so with `Said::ClipboardWritten`)
             ToDesktop::Clipboard { clip } => js::remote_display_write_clipboard(self.number as u32, &clip.text, &clip.html, &clip.png),
@@ -1282,9 +1283,10 @@ fn answered(incoming: &Incoming, shown: &Shown, compositor: usize, event: Event)
 }
 
 // What a binary frame of the connection of that compositor brings to be taken in. None: a part of a message of which
-// there is more to come (`whole`), or that the compositor is there, with nothing else to say, or something of a file,
-// which the browser is told here (web/remote_files.js). One of another version is let go of there and then, with the page
-// hidden too: nothing else it says is to be made anything of, nor is it to be told what this page would tell its own
+// there is more to come (`whole`), or that the compositor is there, with nothing else to say, or something of a file or
+// of who watches, which the browser is told here (web/remote_files.js, web/remote_display.js). One of another version
+// is let go of there and then, with the page hidden too: nothing else it says is to be made anything of, nor is it to
+// be told what this page would tell its own
 fn arrives(whole: &mut Whole, compositor: usize, bytes: Vec<u8>, pictures: &Cell<u32>) -> Option<Event> {
     let message = whole.with(bytes)?;
     if version_of(&message).is_some_and(|version| version != VERSION) {
@@ -1292,16 +1294,21 @@ fn arrives(whole: &mut Whole, compositor: usize, bytes: Vec<u8>, pictures: &Cell
         return Some(Event::OtherVersion);
     }
     // Whoever copies a file waits for the browser to ask for it, and a page whose tab is hidden is not drawn
-    if is_of_files(&message)
+    if is_for_the_browser(&message)
         && let Ok(message) = ToDesktop::decode(&message)
     {
         match message {
             ToDesktop::File { id } => js::remote_files_download(&id),
             ToDesktop::FileNotTaken { name } => js::remote_files_not_taken(&name),
             ToDesktop::TakesFiles => js::remote_files_takes_uploads(),
+            ToDesktop::Watched { by } => js::remote_display_watched(by),
             _ => {}
         }
         return None;
+    }
+    // A session says who watches only if somebody does, and this may be another than the last
+    if version_of(&message).is_some() {
+        js::remote_display_watched(0);
     }
     (message != ToDesktop::StillHere.encode()).then(|| arrived(compositor, message, pictures))
 }
@@ -1485,6 +1492,8 @@ mod js {
         pub fn remote_display_want_keys(wanted: bool);
         pub fn remote_display_send(compositor: u32, bytes: &[u8]);
         pub fn remote_display_warn(text: &str);
+        // So many watch the desktop from other browsers: whoever uses it is to know
+        pub fn remote_display_watched(by: u32);
         // Nothing connects to that compositor any more: this page can't show what it has
         pub fn remote_display_stop(compositor: u32);
         fn remote_display_video(
@@ -1776,6 +1785,17 @@ mod js {
     #[cfg(test)]
     thread_local! {
         pub static FILES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    // And how many it would have been told that watch the desktop
+    #[cfg(test)]
+    thread_local! {
+        pub static WATCHED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub fn remote_display_watched(_by: u32) {
+        #[cfg(test)]
+        WATCHED.with(|watched| watched.borrow_mut().push(_by));
     }
 
     pub fn remote_files_download(_id: &str) {
@@ -3302,6 +3322,16 @@ mod tests {
         cut.pop();
         arrives(&mut Whole::default(), 0, cut, &Cell::new(0));
         assert_eq!(js::FILES.take(), Vec::<String>::new());
+    }
+
+    // Whoever uses the desktop may have its tab hidden, and still sees its title. Nobody does until it is said, which a
+    // session with nobody there does not: one that says hello may be another than the last
+    #[test]
+    fn the_browser_is_told_who_watches_as_it_arrives() {
+        let hears = |message: ToDesktop| arrives(&mut Whole::default(), 0, message.encode(), &Cell::new(0));
+        assert!(hears(ToDesktop::Watched { by: 2 }).is_none());
+        assert!(hears(ToDesktop::Hello { version: VERSION }).is_some());
+        assert_eq!(js::WATCHED.take(), [2, 0]);
     }
 
     // A frame of the page at that time, in seconds: whether it says that there is nobody there, and in how long it asks

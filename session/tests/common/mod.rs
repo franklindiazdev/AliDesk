@@ -1,7 +1,7 @@
-// The whole program as whoever starts it has it (`Session`), what acts as the page (`Viewer`) and what acts as an
-// app of its desktop that copies and pastes (`XApp`). Every session has a folder of its own, which is all it knows
-// of the machine it runs on: neither the screen nor the runtime folder of who runs the tests are within its reach.
-// Several test programs share this, and each uses only a part
+// The whole program as whoever starts it has it (`Session`), what acts as the page (`Viewer`), who only watches
+// (`Watcher`) and what acts as an app of its desktop that copies and pastes (`XApp`). Every session has a folder of its
+// own, which is all it knows of the machine it runs on: neither the screen nor the runtime folder of who runs the tests
+// are within its reach. Several test programs share this, and each uses only a part
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -20,7 +20,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use remote_protocol::{
-    AGAIN_PROTOCOL, Button, Clip, Makes, PAGE_PROTOCOL, SOUND_PROTOCOL, ToCompositor, ToDesktop, Whole, WindowId,
+    AGAIN_PROTOCOL, Button, Clip, Makes, PAGE_PROTOCOL, SHOWN, SOUND_PROTOCOL, ToCompositor, ToDesktop, ToWatcher,
+    WATCH_PATH, Whole, WindowId,
 };
 use tokio_tungstenite::tungstenite::client::{IntoClientRequest, client_with_config};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -303,6 +304,14 @@ impl Session {
         listener
     }
 
+    // Who only watches its desktop, as the address says that they want it
+    pub fn watcher(&self, wants: &str) -> Watcher {
+        let at = format!("ws://localhost{WATCH_PATH}?{wants}");
+        let (socket, _) = client_with_config(at, self.stream(), None).unwrap();
+        socket.get_ref().set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        Watcher { socket, whole: Whole::default(), closed: None }
+    }
+
     // One more connection to its socket, as the service makes them
     pub fn stream(&self) -> UnixStream {
         let mut stream = None;
@@ -516,6 +525,7 @@ pub struct Viewer {
     files: VecDeque<String>,    // the ids of the files there are for it, until it is asked for
     not_taken: VecDeque<String>, // the names of those it was told that it did not take
     takes_files: bool,           // it was told that those that are dropped on it are taken
+    watched: u32,                // how many it was told that watch the desktop
     closed: Option<Option<u16>>, // the connection is, and the code that says why, if there was one
 }
 
@@ -535,7 +545,8 @@ impl Viewer {
         let page = [1280, 800];
         Viewer {
             socket, page, whole: Whole::default(), greeted: false, told_first: Vec::new(), windows, size: None, clips, played,
-            listened_to: false, files: VecDeque::new(), not_taken: VecDeque::new(), takes_files: false, closed: None,
+            listened_to: false, files: VecDeque::new(), not_taken: VecDeque::new(), takes_files: false,
+            watched: 0, closed: None,
         }
     }
 
@@ -614,6 +625,11 @@ impl Viewer {
         self.hear(within, |viewer| viewer.takes_files.then_some(())).is_some()
     }
 
+    // Whether it is told within that time that so many watch the desktop
+    pub fn is_watched(&mut self, by: u32, within: Duration) -> bool {
+        self.hear(within, |viewer| (viewer.watched == by).then_some(())).is_some()
+    }
+
     // What the apps play in that time, both channels in turn. Nothing arrives while nothing sounds
     pub fn hears(&mut self, during: Duration) -> Vec<i16> {
         self.hear(during, |_| None::<()>);
@@ -682,8 +698,70 @@ impl Viewer {
             ToDesktop::File { id } => self.files.push_back(id),
             ToDesktop::FileNotTaken { name } => self.not_taken.push_back(name),
             ToDesktop::TakesFiles => self.takes_files = true,
+            ToDesktop::Watched { by } => self.watched = by,
             _ => {}
         }
+    }
+}
+
+// Who only watches a desktop: it says that it has shown each picture as it comes
+pub struct Watcher {
+    socket: WebSocket<UnixStream>,
+    whole: Whole,
+    closed: Option<Option<u16>>, // as that of a `Viewer`
+}
+
+impl Watcher {
+    // The next thing it is told, within that time, but that the desktop is still there
+    pub fn told(&mut self, within: Duration) -> Option<ToWatcher> {
+        let deadline = Instant::now() + within;
+        while self.closed.is_none() && Instant::now() < deadline {
+            match self.socket.read() {
+                Ok(Message::Binary(part)) => match self.whole.with(part.into()).map(|all| ToWatcher::decode(&all)) {
+                    None | Some(Ok(ToWatcher::StillHere)) => {}
+                    Some(told) => {
+                        let told = told.unwrap();
+                        if let ToWatcher::Picture { .. } = told {
+                            self.socket.send(Message::Binary(SHOWN.to_vec().into())).unwrap();
+                        }
+                        return Some(told);
+                    }
+                },
+                Ok(Message::Close(why)) => {
+                    self.closed = Some(why.map(|why| why.code.into()));
+                    let _ = self.socket.flush();
+                }
+                Ok(_) => {}
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => self.closed = Some(None),
+            }
+        }
+        None
+    }
+
+    // How many pictures come until none does for a second
+    pub fn pictures(&mut self) -> usize {
+        let told = std::iter::from_fn(|| self.told(Duration::from_secs(1)));
+        told.filter(|told| matches!(told, ToWatcher::Picture { .. })).count()
+    }
+
+    // How big the next video is that begins, whose first picture comes after it
+    pub fn begins(&mut self) -> [u32; 2] {
+        loop {
+            match self.told(LONG).expect("no video begins") {
+                ToWatcher::Video { width, height, .. } => {
+                    assert!(matches!(self.told(LONG), Some(ToWatcher::Picture { key: true, .. })));
+                    return [width, height];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // The code its connection is closed with
+    pub fn closed(&mut self) -> Option<u16> {
+        while self.told(LONG).is_some() {}
+        self.closed.flatten()
     }
 }
 

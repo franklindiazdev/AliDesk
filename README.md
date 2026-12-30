@@ -9,6 +9,7 @@ other remote desktops, such as VNC, do not have:
 - An advanced shared clipboard, for text and pictures.
 - File transfer in both directions: the files that are dragged to the page are uploaded to the machine, and the ones
   that are copied to `~/CLIENT` are downloaded to your computer automatically, for a very smooth experience.
+- [View-only links](#only-to-watch-it), to keep an eye on several desktops at once, with the bitrate that you choose.
 
 A service that runs on the machine, at an HTTPS address, asks for the Linux user and password, or takes
 [a link that is good only once](#with-no-password), which is made with a command. It opens the desktop of that user, and
@@ -363,10 +364,61 @@ It opens their desktop once, within one minute. The address in it is the `url` o
 `address`; if there is none either, the one they came to by SSH; and otherwise the name of the machine. Who comes in by
 a link has the keyring of the desktop closed, as it is opened with the password.
 
+### Only to watch it
+
+A desktop can be seen from another browser with no control of it. This gives the address, which is opened once, within
+one minute:
+
+```sh
+alidesk view               # for your own desktop, which has to be open
+sudo alidesk view USER     # for the one of that user
+```
+
+Who opens it sees the desktop as a video, with its pointer, and has nothing else of it: neither sound, nor the clipboard,
+nor files, and what they type or click there goes nowhere. It takes the desktop from nobody, and whoever uses it is told:
+by a notice as somebody begins to watch, and by `(watched)` in the title of the tab for as long as they do.
+
+It is meant for having several in sight, each in a small window of the browser, and so how much of the network each may
+take is in its address:
+
+```
+https://machine:7900/view/TOKEN?bitrate=150k&fps=5&width=640
+```
+
+| | Unless told | |
+|---|---|---|
+| `bitrate` | `150k` | how many bits a second the video may take, from `20k` to `20m` |
+| `fps` | `5` | how many pictures a second it has at the most, from 1 to 30 |
+| `width` | `1280` | how wide it is, in pixels, from 160 to 3840, and never wider than the desktop |
+
+What to know of it:
+
+- Once it is open, that address goes on being good in that browser, and in no other: it can be loaded again, kept as a
+  bookmark, or given another bitrate, with no other link. It is over when the desktop ends, when the service is started
+  again, or when it is ended with the command below.
+- The bitrate is a limit, held over some seconds. A desktop where nothing moves takes nearly nothing. When all of it
+  changes at once, that picture goes whole, and the next ones wait until there is room for them. With a low one, what
+  moves is blurred, and gets sharp once it is still.
+- A window that nobody sees, as one that is minimized or a tab behind another, takes nothing until somebody does.
+- A desktop can be watched in 8 windows at once. Each has its own video, which takes the processor of the machine some 2
+  to 5 ms for each picture.
+- A desktop that was opened with an AliDesk from before there was this can't be watched until it is closed and opened
+  again.
+
+And who is watching, which each user can ask of their own desktop, and root of all of them:
+
+```sh
+alidesk viewers            # from where, since when, the bitrate that was asked for, and the one that it takes now
+alidesk viewers --end 2    # ends that one, by its number: it does not come back
+```
+
+One that has no window open now is there too, as it can be opened again.
+
 ### For the administrator
 
 ```sh
 sudo alidesk list          # who has a desktop open, since when, and from where it is being looked at
+sudo alidesk viewers       # who watches a desktop with no control of it, as above
 sudo alidesk stop USER     # ends the desktop of that user, with all that is open in it
 journalctl -t alidesk      # who logs in, from where and how, and when each desktop ended
 journalctl -t alidesk-session _UID=1001    # what the desktops of that user say of themselves
@@ -459,6 +511,9 @@ there is ended. Then there is also:
   the virtual machine drops or refuses what comes for AliDesk meanwhile (with `nft`);
 - the desktop that is chosen at the login, the last one if nothing is, and the one that is open already;
 - a desktop opened with the link of `alidesk link`;
+- a desktop that is only watched, with the link of `alidesk view`: that it is seen while its page goes on with it, that
+  what is done there does nothing, that it takes no more than the bitrate of its address, as the browser counts it, and
+  that it is over once it is ended;
 - files copied to `~/CLIENT`, by a command and pasted and cut in the file manager, which the browser downloads, a
   folder, which is refused, and several that are moved with a browser that lets no site download more than one: none of
   them is lost;

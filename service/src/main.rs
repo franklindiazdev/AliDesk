@@ -1,7 +1,8 @@
 // AliDesk as it is installed on a machine, /usr/bin/alidesk. Its first argument says what it is:
 //
 //   alidesk serve    the service, which runs as root: the https, the login, and the way of each person to their desktop
-//   alidesk link     and `list` and `stop`, what is asked of it from a terminal of the machine (src/control.rs)
+//   alidesk link     and `view`, `viewers`, `list` and `stop`, what is asked of it from a terminal of the machine
+//                    (src/control.rs)
 //   alidesk open     opens the desktop of somebody and stays with it until it ends. It is started by the service and
 //                    not by hand: who is to be let in is read from what is written to it (src/opener.rs)
 use std::ffi::{OsStr, OsString};
@@ -29,6 +30,9 @@ use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "\
 Usage: alidesk link                    gives an address that opens your desktop in a browser, once
+       alidesk view [USER]             gives one to only watch it, once, or that of USER (as root)
+       alidesk viewers                 says who watches your desktop, or any desktop (as root)
+       alidesk viewers --end VIEW      ends one of them, by its number
        alidesk list                    says which desktops are open (as root)
        alidesk stop USER               ends the desktop of USER (as root)
        alidesk serve [--config FILE]   is the service (as root): sudo systemctl start alidesk";
@@ -51,6 +55,10 @@ fn main() -> ExitCode {
     match arguments.as_deref() {
         Some(["open"]) => opener::run(),
         Some(["link"]) => control::asks(&Request::Link),
+        Some(["view"]) => control::asks(&Request::View { user: None }),
+        Some(["view", user]) => control::asks(&Request::View { user: Some((*user).to_owned()) }),
+        Some(["viewers"]) => control::asks(&Request::Viewers),
+        Some(["viewers", "--end", view]) if let Ok(number) = view.parse() => control::asks(&Request::End { number }),
         Some(["list"]) => control::asks(&Request::List),
         Some(["stop", user]) => control::asks(&Request::Stop { user: (*user).to_owned() }),
         Some(["serve"]) => serves(None),
@@ -149,6 +157,8 @@ async fn run(
         desktops: Desktops::new(desktops::FOLDER),
         logins: Default::default(),
         links: Default::default(),
+        links_to_watch: Default::default(),
+        watches: Default::default(),
         looking: Default::default(),
         slowing: Default::default(),
         open: Arc::new(Openers::new(settings.clone())),

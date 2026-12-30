@@ -26,6 +26,8 @@ hyper-util = { version = "0.1.21", features = ["service", "tokio"] }
 libc = "0.2"
 # The certificate made here
 rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
+# How a session is asked to be watched, and with what. (What a page and it say to each other is only passed on)
+remote_protocol = { workspace = true }
 # The fingerprint of the certificate, and the tokens of the logins. It is also the cryptography of rcgen and of the TLS,
 # which are told so with `default-features = false`: by themselves they would bring another one besides, aws-lc-rs
 ring = "0.17.14"
@@ -44,6 +46,4 @@ tower-http = { version = "0.7.1", features = ["fs"] }
 [dev-dependencies]
 # A page and a session for the tests of the way between them
 futures-util = { version = "0.3.34", features = ["sink"] }
-# What a page says to a session and is told by it, for the one that looks at a whole desktop (tests/machine)
-remote_protocol = { workspace = true }
 tokio-tungstenite = "0.28.0"

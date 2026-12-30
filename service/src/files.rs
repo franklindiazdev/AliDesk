@@ -244,13 +244,13 @@ fn disposition(says: &HeaderMap) -> HeaderValue {
 }
 
 // The connection to the session that something was asked on, until this is dropped
-struct Connected {
+pub(crate) struct Connected {
     _until: oneshot::Sender<Infallible>,
 }
 
 // A connection to the session, for one request. With what comes of it dropped it is closed, and not before, though all
 // of the answer has come: that is how the session knows that nobody wants it any more
-async fn connects(session: &Path) -> Result<(http1::SendRequest<Body>, Connected), String> {
+pub(crate) async fn connects(session: &Path) -> Result<(http1::SendRequest<Body>, Connected), String> {
     let stream = UnixStream::connect(session).await.map_err(|error| format!("connecting: {error}"))?;
     let handshake = http1::handshake::<_, Body>(TokioIo::new(stream)).await;
     let (sender, connection) = handshake.map_err(|error| error.to_string())?;
@@ -269,7 +269,7 @@ async fn connects(session: &Path) -> Result<(http1::SendRequest<Body>, Connected
     Ok((sender, Connected { _until: until }))
 }
 
-fn asks(method: Method, path: &str, body: Body) -> Result<Request, String> {
+pub(crate) fn asks(method: Method, path: &str, body: Body) -> Result<Request, String> {
     let request = Request::builder().method(method).uri(path).header(header::HOST, "localhost");
     request.body(body).map_err(|error| error.to_string())
 }

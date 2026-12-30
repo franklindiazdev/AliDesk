@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{{user}} on {{machine}}</title>
+    <link rel="icon" href="data:," />
+    <style>
+        html, body {
+            height: 100%;
+            margin: 0;
+            overflow: hidden;
+            background: #000;
+        }
+        /* As big as fits in the window, which may be small and of any shape */
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+        }
+        /* What is seen is what there was before the connection was lost */
+        .old canvas {
+            opacity: 0.3;
+        }
+        #said {
+            position: fixed;
+            inset: 50% 0 auto;
+            translate: 0 -50%;
+            margin: 0;
+            padding: 0 16px;
+            color: #fff;
+            font: 16px/1.5 system-ui, sans-serif;
+            text-align: center;
+            overflow-wrap: anywhere;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="desktop" role="img" aria-label="The desktop of {{user}}"></canvas>
+    <p id="said" role="status">Connecting…</p>
+    <noscript><p>This page needs JavaScript.</p></noscript>
+    <script type="module" src="/view.js"></script>
+</body>
+</html>

@@ -287,7 +287,8 @@ impl Files {
                 };
                 let _ = tokio::time::timeout(LEAVES_WITHIN, leaves).await;
             }
-            Asked::WebSocket | Asked::Nothing => answers(&mut stream, "404 Not Found").await,
+            Asked::Watches => answers(&mut stream, "204 No Content").await,
+            Asked::WebSocket | Asked::Watch(_) | Asked::Nothing => answers(&mut stream, "404 Not Found").await,
         }
     }
 }

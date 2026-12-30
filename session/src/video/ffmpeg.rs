@@ -4,7 +4,8 @@
 // Each is asked for the same thing: a video that travels as it is made. Every picture comes out as
 // soon as it is given, none waits for the ones to come, and none but the first can be decoded
 // without the ones before it. Not for a number of bits per second: for pictures as good as each other,
-// as many bytes as that takes.
+// as many bytes as that takes. But for who only watches (watch.rs), which is for a number of bits, and
+// always the processor's (`at_a_bitrate`).
 // The picture goes to the encoder from memory, as the window is kept (window.rs): what an app draws
 // with the card is read back first (gpu.rs), even when the same card then encodes it
 use std::ffi::{CStr, CString};
@@ -37,6 +38,13 @@ const QUALITY_STEP: i32 = 23;
 // that changes whole took 57 ms with one, 21 ms with four and no less with eight
 const MOST_THREADS: usize = 4;
 
+// What the pictures of a video are made for
+#[derive(Clone, Copy)]
+enum Made {
+    AsGood,                              // to be as good as each other, whatever they take
+    ToTake { bits: u32, pictures: u32 }, // to take that many bits a second together, being so many
+}
+
 // The encoders of one kind
 pub struct H264 {
     kind: Kind,
@@ -65,7 +73,7 @@ impl H264 {
         };
         let video = Self { kind, card };
         let size = [640, 480];
-        let mut encoder = Ffmpeg::new(&video, size)?;
+        let mut encoder = Ffmpeg::new(&video.kind, &video.card, size, Made::AsGood)?;
         let picture = encoder.encode(&vec![0; Rect::whole(size).bytes()], Rect::whole(size)).ok_or("it makes no picture")?;
         // The first picture of a video has to be one a decoder can start with
         if !picture.key || h264_codec(&picture.data).is_none() {
@@ -80,10 +88,10 @@ impl Video for H264 {
         if size.iter().any(|side| !(SHORTEST..=LONGEST).contains(side)) {
             return None;
         }
-        if self.kind == Kind::Cpu && size[0].div_ceil(16) * size[1].div_ceil(16) > MOST_SQUARES_OF_CPU {
+        if self.kind == Kind::Cpu && !fits_the_cpu(size) {
             return None;
         }
-        match Ffmpeg::new(self, size) {
+        match Ffmpeg::new(&self.kind, &self.card, size, Made::AsGood) {
             Ok(encoder) => Some(Box::new(encoder)),
             Err(error) => {
                 // Not always the end of its video: the processor may stand behind (video.rs)
@@ -93,6 +101,23 @@ impl Video for H264 {
             }
         }
     }
+}
+
+// An encoder for a video of that size that takes about that many bits a second, if it is given so many pictures in one.
+// A picture may take several times what is its own when what is seen changes whole. Both sides have to be even. It is
+// the processor's, and with one thread: it is for who watches from elsewhere, who is not to take the desktop from who
+// uses it
+pub fn at_a_bitrate(size: [u32; 2], bits: u32, pictures: u32) -> Result<Box<dyn Encoder>, String> {
+    // SAFETY: only sets how much FFmpeg prints: what goes wrong, and no more
+    unsafe { ff::av_log_set_level(ff::AV_LOG_ERROR) };
+    if size.iter().any(|side| *side > LONGEST) || !fits_the_cpu(size) {
+        return Err(format!("a picture of {}×{} pixels is too big", size[0], size[1]));
+    }
+    Ok(Box::new(Ffmpeg::new(&Kind::Cpu, &Card(null_mut()), size, Made::ToTake { bits, pictures })?))
+}
+
+fn fits_the_cpu(size: [u32; 2]) -> bool {
+    size[0].div_ceil(16) * size[1].div_ceil(16) <= MOST_SQUARES_OF_CPU
 }
 
 impl Card {
@@ -198,15 +223,16 @@ impl Parts {
 }
 
 impl Ffmpeg {
-    fn new(video: &H264, window: [u32; 2]) -> Result<Self, String> {
+    fn new(kind: &Kind, card: &Card, window: [u32; 2], made: Made) -> Result<Self, String> {
         let picture = Nv12::new(window);
         let (width, height) = (picture.size[0] as i32, picture.size[1] as i32);
-        let (name, options): (&CStr, &[(&CStr, &CStr)]) = match video.kind {
+        let (name, options): (&CStr, &[(&CStr, &CStr)]) = match kind {
             // The fastest it has, for pictures that leave as they come; none kept to be sent later
             Kind::Nvenc => (c"h264_nvenc", &[(c"preset", c"p1"), (c"tune", c"ull"), (c"zerolatency", c"1"), (c"delay", c"0"), (c"rc", c"constqp"), (c"qp", QUALITY)]),
             Kind::Vaapi(_) => (c"h264_vaapi", &[(c"rc_mode", c"CQP"), (c"qp", QUALITY), (c"async_depth", c"1")]),
-            // For pictures as good as each other, and not for a number of bits per second
-            Kind::Cpu => (c"libopenh264", &[(c"rc_mode", c"quality")]),
+            // For pictures as good as each other, or for a number of bits per second
+            Kind::Cpu if matches!(made, Made::AsGood) => (c"libopenh264", &[(c"rc_mode", c"quality")]),
+            Kind::Cpu => (c"libopenh264", &[(c"rc_mode", c"bitrate")]),
         };
         // SAFETY: plain calls into FFmpeg with what it gave back, each checked before it is used.
         // Whatever is allocated is owned by `encoder` from the start, so it is freed if this fails
@@ -215,7 +241,7 @@ impl Ffmpeg {
             if codec.is_null() {
                 return Err("the FFmpeg of this node does not have it".to_owned());
             }
-            let slow_to_close = video.kind != Kind::Cpu;
+            let slow_to_close = *kind != Kind::Cpu;
             let mut encoder = Self { context: ff::avcodec_alloc_context3(codec), frame: ff::av_frame_alloc(), in_card: null_mut(), packet: ff::av_packet_alloc(), picture, made: 0, slow_to_close };
             if encoder.context.is_null() || encoder.frame.is_null() || encoder.packet.is_null() {
                 return Err("out of memory".to_owned());
@@ -237,16 +263,26 @@ impl Ffmpeg {
             context.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
             context.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
             // OpenH264 takes no other pictures than these, with each color apart
-            let format = if video.kind == Kind::Cpu { ff::AVPixelFormat::AV_PIX_FMT_YUV420P } else { ff::AVPixelFormat::AV_PIX_FMT_NV12 };
+            let format = if *kind == Kind::Cpu { ff::AVPixelFormat::AV_PIX_FMT_YUV420P } else { ff::AVPixelFormat::AV_PIX_FMT_NV12 };
             context.pix_fmt = format;
-            if video.kind == Kind::Cpu {
-                // It has no option for the level of quality: it is left no other to choose
-                (context.qmin, context.qmax) = (QUALITY_STEP, QUALITY_STEP);
-                let threads = std::thread::available_parallelism().map_or(1, |processors| processors.get().min(MOST_THREADS));
+            if *kind == Kind::Cpu {
+                let threads = match made {
+                    Made::AsGood => {
+                        // It has no option for the level of quality: it is left no other to choose
+                        (context.qmin, context.qmax) = (QUALITY_STEP, QUALITY_STEP);
+                        std::thread::available_parallelism().map_or(1, |processors| processors.get().min(MOST_THREADS))
+                    }
+                    Made::ToTake { bits, pictures } => {
+                        (context.bit_rate, context.rc_max_rate) = (bits.into(), bits.into());
+                        context.time_base = ff::AVRational { num: 1, den: pictures as i32 };
+                        context.framerate = ff::AVRational { num: pictures as i32, den: 1 };
+                        1
+                    }
+                };
                 (context.thread_count, context.slices) = (threads as i32, threads as i32);
             }
-            if !video.card.0.is_null() {
-                encoder.in_card = pictures_in(video.card.0, width, height)?;
+            if !card.0.is_null() {
+                encoder.in_card = pictures_in(card.0, width, height)?;
                 context.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
                 context.hw_frames_ctx = ff::av_buffer_ref(encoder.in_card);
             }
@@ -554,7 +590,7 @@ mod tests {
     fn an_encoder_freed_by_a_thread_of_its_own_is_waited_for() {
         let video = H264::open(Kind::Cpu).unwrap();
         for _ in 0..3 {
-            let mut encoder = Ffmpeg::new(&video, [200, 200]).unwrap();
+            let mut encoder = Ffmpeg::new(&video.kind, &video.card, [200, 200], Made::AsGood).unwrap();
             encoder.slow_to_close = true;
             drop(encoder);
         }
@@ -599,6 +635,46 @@ mod tests {
             }
         }
         assert_eq!(keys, [0]);
+    }
+
+    // How many bits a second a video takes that is made for no more than `bits`: 10 seconds of a window that changes
+    // whole each time, 5 times a second
+    fn takes(bits: u32) -> u32 {
+        let size = [640, 360];
+        let mut encoder = at_a_bitrate(size, bits, 5).unwrap();
+        let mut decoder = Decoder::new();
+        let whole = Rect::whole(size);
+        let pictures: Vec<Picture> = (0..50).map(|n| encoder.encode(&squares(size, n), whole).unwrap()).collect();
+        for (n, picture) in pictures.iter().enumerate() {
+            assert_eq!((picture.key, h264_codec(&picture.data).is_some()), (n == 0, n == 0), "picture {n}");
+            assert_eq!(decoder.decode(&picture.data).expect("each is shown as it comes").size, size);
+        }
+        pictures.iter().map(|picture| picture.data.len() as u32 * 8).sum::<u32>() / 10
+    }
+
+    #[test]
+    fn a_video_with_a_bitrate_takes_about_that() {
+        let (little, more) = (takes(200_000), takes(1_000_000));
+        assert!((100_000..300_000).contains(&little), "{little} bits a second, asked for 200000");
+        // (these squares are as good as they can be with some 450000)
+        let is_more = (2 * little..1_300_000).contains(&more);
+        assert!(is_more, "{more} bits a second, asked for 1000000, and {little} with 200000");
+    }
+
+    // Who watches a desktop may have it as small as a stamp. (One that shows nothing new for a while gets better)
+    #[test]
+    fn a_small_video_with_a_bitrate_gets_better_while_nothing_moves() {
+        let size = [32, 16];
+        let mut encoder = at_a_bitrate(size, 20_000, 5).unwrap();
+        let mut decoder = Decoder::new();
+        let pixels = window(size, Rect::new(0, 0, 16, 16));
+        let mut again = || decoder.decode(&encoder.encode(&pixels, Rect::whole(size)).unwrap().data).unwrap();
+        let last = (0..15).map(|_| again()).last();
+        let last = last.unwrap();
+        assert_eq!(last.size, size);
+        let (white, gray) = (last.light_at(4, 8), last.light_at(28, 8));
+        assert!(is_white(white) && is_gray(gray), "{white} {gray}");
+        assert!(at_a_bitrate([4098, 400], 20_000, 5).is_err());
     }
 
     #[test]

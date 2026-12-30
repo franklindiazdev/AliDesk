@@ -120,6 +120,6 @@ export CARGO_TARGET_DIR=$here/target/alone
 cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --target wasm32-unknown-unknown
 cargo check --workspace --all-targets --locked --offline
 cargo rustc -p alidesk_viewer --target wasm32-unknown-unknown --locked --offline -- -D warnings
-node --test viewer/web/*.test.js
+node --test viewer/web/*.test.js service/src/pages/*.test.js
 
 echo "AliDesk stands on its own"

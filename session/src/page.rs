@@ -4,15 +4,18 @@
 // and is given to it (`Said`). The one for sound is of a thread of its own (sound/thread.rs), which is told here who
 // has it; and what is said on the one for the camera goes to that (camera.rs). Which page they are of, and which has
 // the desktop when more than one would, is in page/pages.rs.
-// And what moves goes to it as video, if it shows it and there are encoders to make it with
+// And what moves goes to it as video, if it shows it and there are encoders to make it with.
+// Others may only look at the desktop meanwhile, from other browsers: those are in watch.rs, and take it from nobody
 use std::time::{Duration, Instant};
 
-use remote_protocol::{ToCompositor, ToDesktop, VERSION};
+use remote_protocol::{PointerShape, ToCompositor, ToDesktop, VERSION};
 
 use crate::camera::Camera;
 use crate::desktop::{DesktopId, FromDesktop, Kind, ToDesktopQueue, ToSound};
 use crate::files::Files;
+use crate::source::SLOWEST_TICK;
 use crate::video::Video;
+use crate::watch::Watchers;
 use crate::window::Window;
 
 // Which page has the desktop, when more than one would
@@ -35,6 +38,7 @@ pub struct Page {
     files: Option<Files>, // what gives files to its browser (files.rs), which is told which page there is
     takes_files: bool,    // those that are dropped on it are kept on this machine
     video: Option<Box<dyn Video>>, // where the encoders for what moves come from. None: nothing goes as video
+    watchers: Watchers, // who only looks at the desktop, from other browsers
     start: Instant,
 }
 
@@ -58,6 +62,7 @@ impl Page {
             files: None,
             takes_files: false,
             video,
+            watchers: Watchers::default(),
             start: Instant::now(),
         }
     }
@@ -65,6 +70,24 @@ impl Page {
     // Something happened at the desktop's end. None: it is not for whoever has the picture, as it was of the sound or
     // of the camera, or what only this is to know, or of one that is not let in or does not have the desktop any more
     pub fn hear(&mut self, event: FromDesktop) -> Option<Said> {
+        // Who watches is none of the page's connections, and what becomes of theirs is only for it to know
+        match event {
+            FromDesktop::Connected { desktop, queue, kind: Kind::Watch(wanted), .. } => {
+                if self.watchers.come(desktop, queue, wanted) {
+                    self.tell_watched();
+                }
+                return None;
+            }
+            FromDesktop::Shown { desktop } => {
+                self.watchers.shown(desktop);
+                return None;
+            }
+            FromDesktop::Disconnected { desktop } if self.watchers.gone(desktop) => {
+                self.tell_watched();
+                return None;
+            }
+            _ => {}
+        }
         // One that is not let in: dropping its queue closes it, as one whose place another page took
         if !self.pages.hear(&event) {
             return None;
@@ -94,9 +117,13 @@ impl Page {
                 if self.takes_files {
                     self.send(ToDesktop::TakesFiles);
                 }
+                if self.watchers.count() > 0 {
+                    self.tell_watched();
+                }
                 self.tell_files();
                 Some(Said::Came)
             }
+            FromDesktop::Connected { kind: Kind::Watch(_), .. } | FromDesktop::Shown { .. } => None, // (seen to above)
             FromDesktop::Disconnected { desktop } => {
                 self.tell_sound(FromDesktop::Disconnected { desktop });
                 if let Some(camera) = &mut self.camera {
@@ -194,6 +221,24 @@ impl Page {
         self.tell_files();
     }
 
+    // How often an app may draw at the most, for who there is to see it: as often as it wants for a page that shows its
+    // window. If it shows none of it (`unseen`), or there is none, as often as who watches looks
+    pub fn draws_every(&self, unseen: bool) -> Duration {
+        if self.is_there() && !unseen { Duration::ZERO } else { self.watchers.every().unwrap_or(SLOWEST_TICK) }
+    }
+
+    // Every TICK, how the desktop looks now, for who watches it: its window, and its pointer, if there is one to be
+    // seen, with where in that window it is
+    pub fn look(&mut self, window: Option<&Window>, pointer: Option<(&PointerShape, (i32, i32))>) {
+        self.watchers.look(self.start.elapsed(), window, pointer);
+    }
+
+    // What who watches sees
+    #[cfg(test)]
+    pub fn seen(&self) -> Option<([u32; 2], &[u8])> {
+        self.watchers.seen()
+    }
+
     // How many processes have held the camera's device open for a moment, up to now, but this one
     pub fn camera_held(&mut self, holders: u32) {
         let now = self.now();
@@ -207,6 +252,11 @@ impl Page {
         if let Some(sound) = &self.sound {
             let _ = sound.send(event);
         }
+    }
+
+    // Whoever uses the desktop knows whether others see it
+    fn tell_watched(&self) {
+        self.send(ToDesktop::Watched { by: self.watchers.count() });
     }
 
     // Which page has the desktop now, for the files to go to it. What they have of the one before is let go of: its
@@ -231,7 +281,9 @@ mod tests {
     use crate::camera::Work;
     use crate::desktop::{Opener, Queued, queue};
     use crate::files::Files;
+    use crate::source::SLOWEST_TICK;
     use crate::video::{Encoder, Picture};
+    use crate::watch::Wanted;
     use crate::window::ByteOrder;
 
     // Something happens at the desktop's end: a connection of that page. `again`: it is one it lost, made again
@@ -344,6 +396,59 @@ mod tests {
         assert!(!page.is_there() && leaves(&mut page, 2).is_none());
         // Now it is
         assert!(matches!(connects(&mut page, 4, Kind::Windows, "a", true).0, Some(Said::Came)));
+    }
+
+    const WATCHES: Kind = Kind::Watch(Wanted { bits: 150_000, pictures: 5, width: 640 });
+
+    #[test]
+    fn who_watches_takes_the_desktop_from_nobody() {
+        let mut page = Page::new(None);
+        let struck = || ToCompositor::Key { key: Key::Enter };
+        let mut first = comes(&mut page, 1, "a");
+        let (said, mut watcher) = connects(&mut page, 2, WATCHES, "b", false);
+        assert!(said.is_none() && !is_closed(&mut watcher));
+        // The page is told, and still has the desktop
+        assert_eq!([(); 3].map(|_| sent(&mut first)), [HELLO, Some(ToDesktop::Watched { by: 1 }), None]);
+        assert!(matches!(says(&mut page, 1, struck()), Some(Said::Message(_))));
+        // What is said by who watches is for nobody
+        assert!(page.hear(FromDesktop::Shown { desktop: 2 }).is_none() && says(&mut page, 2, struck()).is_none());
+
+        // Another page takes it from the one there was, but not from who watches, and is told of them
+        let mut second = comes(&mut page, 3, "c");
+        assert!(is_closed(&mut first) && !is_closed(&mut watcher));
+        assert_eq!([(); 3].map(|_| sent(&mut second)), [HELLO, Some(ToDesktop::Watched { by: 1 }), None]);
+        let (said, _another) = connects(&mut page, 4, WATCHES, "b", false);
+        assert!(said.is_none() && leaves(&mut page, 2).is_none() && page.is_there());
+        assert_eq!([2, 1].map(|by| sent(&mut second) == Some(ToDesktop::Watched { by })), [true, true]);
+
+        // With no page there it is still watched, which keeps none from coming back
+        assert!(matches!(leaves(&mut page, 3), Some(Said::Left)));
+        assert!(matches!(connects(&mut page, 5, Kind::Windows, "a", true).0, Some(Said::Came)));
+    }
+
+    // One more than there may be is closed, and is not one of them for the page either
+    #[test]
+    fn who_is_not_let_in_to_watch_is_not_counted() {
+        let mut page = Page::new(None);
+        let mut only = comes(&mut page, 1, "a");
+        let _eight: Vec<Queued> = (2..10).map(|desktop| connects(&mut page, desktop, WATCHES, "b", false).1).collect();
+        let (_, mut ninth) = connects(&mut page, 10, WATCHES, "b", false);
+        assert!(is_closed(&mut ninth) && leaves(&mut page, 10).is_none());
+        let told: Vec<ToDesktop> = std::iter::from_fn(|| sent(&mut only)).collect();
+        assert_eq!((told.len(), told.last()), (9, Some(&ToDesktop::Watched { by: 8 })));
+    }
+
+    #[test]
+    fn apps_draw_for_who_watches_if_the_page_does_not_see_them() {
+        let mut page = Page::new(None);
+        let fifth = Duration::from_millis(200);
+        assert_eq!(page.draws_every(false), SLOWEST_TICK);
+        let (_, _watcher) = connects(&mut page, 1, WATCHES, "b", false);
+        assert_eq!(page.draws_every(false), fifth);
+        let _windows = comes(&mut page, 2, "a");
+        assert_eq!((page.draws_every(false), page.draws_every(true)), (Duration::ZERO, fifth));
+        leaves(&mut page, 1);
+        assert_eq!((page.draws_every(false), page.draws_every(true)), (Duration::ZERO, SLOWEST_TICK));
     }
 
     // The files are given by another connection (files.rs), which is told where the page is

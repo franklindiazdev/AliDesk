@@ -160,6 +160,18 @@ fn start(_kind: &Kind) -> Result<Box<dyn Video>, String> {
     Err("this compositor was built without it (see the h264 feature in its Cargo.toml)".to_owned())
 }
 
+// An encoder for who only watches the desktop (watch.rs): a video of that size that takes about that many bits a
+// second, if it is given so many pictures in one. Whoever makes the video of the windows, this is the processor's
+#[cfg(feature = "h264")]
+pub fn at_a_bitrate(size: [u32; 2], bits: u32, pictures: u32) -> Result<Box<dyn Encoder>, String> {
+    ffmpeg::at_a_bitrate(size, bits, pictures)
+}
+
+#[cfg(not(feature = "h264"))]
+pub fn at_a_bitrate(_size: [u32; 2], _bits: u32, _pictures: u32) -> Result<Box<dyn Encoder>, String> {
+    start(&Kind::Cpu).map(|_| unreachable!("there are no encoders"))
+}
+
 // Who has encoders to give: one per window with a video going
 pub trait Video {
     // An encoder for the pictures of a window of that size, in pixels. None if there is none that

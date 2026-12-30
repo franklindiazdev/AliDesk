@@ -2,7 +2,8 @@
 // session (`connect`). It repeats the handshake before the session, on its Unix socket, and from the session's answer
 // on passes the bytes both ways as they come. It never reads them: what the page and the session say to each other can
 // change without this knowing. Who may open a desktop is not asked here: whatever is let through reaches the session,
-// so whoever calls it knows whose desktop it is (site.rs, behind the login).
+// so whoever calls it knows whose desktop it is (site.rs, behind the login), and whether it is to have it or only to
+// watch it (`To`).
 //
 // And the same with no login, for trying it (examples/try_desktop.rs), served only where whoever can connect may have
 // the desktop: an address of this machine.
@@ -33,14 +34,16 @@ use axum::{Extension, Router};
 use hyper::client::conn::http1;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
+use remote_protocol::WATCH_PATH;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::time::{sleep, timeout};
 use tower_http::services::ServeDir;
 
-use crate::files::{download, upload};
+use crate::files::{asks, connects, download, upload};
 use crate::listen::{Rarely, Reached};
 use crate::lock;
+use crate::watch::Window;
 
 // What is served with no login, and to whom
 pub struct Front {
@@ -85,7 +88,7 @@ pub(crate) fn routes_with(front: Front, scheme: &'static str, waits: Waits) -> R
     let files = ServeDir::new(&front.viewer);
     let front = Arc::new(front);
     let desktop = async move |State(front): State<Arc<Front>>, request: Request| {
-        connect(&front.session, scheme, waits, std::future::pending(), request).await
+        connect(&front.session, scheme, waits, std::future::pending(), To::Page, request).await
     };
     // (it is not asked for with a HEAD: the session gives it once)
     let file = async move |State(front): State<Arc<Front>>,
@@ -160,6 +163,28 @@ fn name_and_port(authority: &str, left_out: u16) -> Option<(&str, u16)> {
     }
 }
 
+// What of a desktop a WebSocket is to
+pub(crate) enum To {
+    Page,          // to have it, with the subprotocols that its browser asks for
+    Watch(Window), // only to see it, as that window of a view wants to
+}
+
+// Whether the desktop of the session that listens on that socket can be watched. One that was opened with an AliDesk of
+// before takes any WebSocket for its page, so it is asked this with none. An error is that it does not answer
+pub(crate) async fn can_be_watched(session: &Path, waits: Waits) -> Result<bool, String> {
+    let answers = async {
+        let (mut sender, _connected) = connects(session).await?;
+        // (one from before there were files hangs up on what is no WebSocket)
+        let answer = sender.send_request(asks(Method::GET, WATCH_PATH, Body::empty())?).await;
+        Ok(answer.is_ok_and(|answer| answer.status() == StatusCode::NO_CONTENT))
+    };
+    timeout(waits.answer, answers).await.unwrap_or_else(|_| Err(late(waits)))
+}
+
+fn late(waits: Waits) -> String {
+    format!("no answer in {} s", waits.answer.as_secs_f32())
+}
+
 // Lets a page, served with that scheme, through to the session that listens on that socket, or says why not. The
 // connection there is after ends once `ended` does, which is kept for as long as it is open
 pub(crate) async fn connect(
@@ -167,6 +192,7 @@ pub(crate) async fn connect(
     scheme: &str,
     waits: Waits,
     ended: impl Future<Output = ()> + Send + 'static,
+    to: To,
     mut request: Request,
 ) -> Response {
     let refuse = |status, why: &str| refuse(status, "", &REFUSED, why);
@@ -180,15 +206,28 @@ pub(crate) async fn connect(
     let Some(page) = request.extensions_mut().remove::<OnUpgrade>() else {
         return refuse(StatusCode::BAD_REQUEST, "the connection it came on can't be handed over");
     };
-    let protocols: Vec<HeaderValue> = request.headers().get_all(header::SEC_WEBSOCKET_PROTOCOL).iter().cloned().collect();
+    let (at, protocols, window) = match to {
+        To::Page => {
+            let protocols = request.headers().get_all(header::SEC_WEBSOCKET_PROTOCOL).iter().cloned().collect();
+            ("/".to_owned(), protocols, None)
+        }
+        To::Watch(window) => {
+            match can_be_watched(session, waits).await {
+                Ok(true) => {}
+                Ok(false) => return refuse(StatusCode::NOT_IMPLEMENTED, "one of an older AliDesk can't be watched"),
+                Err(why) => return no_desktop(session, &why),
+            }
+            (window.wanted().at(), Vec::new(), Some(window))
+        }
+    };
 
     let asked = async {
         let stream = UnixStream::connect(session).await.map_err(|error| format!("connecting: {error}"))?;
         let watch = watch(&stream).map_err(|error| format!("watching the connection: {error}"))?;
-        Ok::<_, String>((ask(stream, &key, &protocols).await?, watch))
+        Ok::<_, String>((ask(stream, &at, &key, &protocols).await?, watch))
     };
     let answered = timeout(waits.answer, asked).await;
-    let answered = answered.unwrap_or_else(|_| Err(format!("no answer in {} s", waits.answer.as_secs_f32())));
+    let answered = answered.unwrap_or_else(|_| Err(late(waits)));
     let (answer, watch) = match answered {
         Ok(answered) => answered,
         Err(why) => return no_desktop(session, &why),
@@ -197,7 +236,10 @@ pub(crate) async fn connect(
     // On its own, not in this call: the call ends with the 101
     tokio::spawn(async move {
         match page.await {
-            Ok(page) => pass(page, answer.session, watch, waits.last_words, ended).await,
+            Ok(page) => {
+                let goes = |bytes| window.iter().for_each(|window| window.passes(bytes));
+                pass(page, answer.session, watch, waits.last_words, goes, ended).await;
+            }
             Err(error) => {
                 lock(&REFUSED).say(|| format!("The connection to the session was not handed over: {error}"));
             }
@@ -254,18 +296,18 @@ struct Answer {
     session: Upgraded,
 }
 
-// The handshake again, before the session: `GET /` with the subprotocols the page asked for. Nothing else of
-// what the browser sent goes on: no cookie, no Authorization, and no extension, which would be between the
-// two and unknown here. The key is the page's own, so that the session's answer to it is the one its browser
-// expects
-async fn ask(stream: UnixStream, key: &HeaderValue, protocols: &[HeaderValue]) -> Result<Answer, String> {
+// The handshake again, before the session: a GET of that address of it with those subprotocols, which are the ones the
+// page asked for. Nothing else of what the browser sent goes on: no cookie, no Authorization, and no extension, which
+// would be between the two and unknown here. The key is the page's own, so that the session's answer to it is the one
+// its browser expects
+async fn ask(stream: UnixStream, at: &str, key: &HeaderValue, protocols: &[HeaderValue]) -> Result<Answer, String> {
     let handshake = http1::handshake::<_, Body>(TokioIo::new(stream)).await;
     let (mut sender, connection) = handshake.map_err(|error| error.to_string())?;
     // hyper sends and reads through this, and with the session's 101 it hands the socket over. On its
     // own, as hyper wants it: it ends by itself when the session is given up on
     tokio::spawn(connection.with_upgrades());
     let mut request = Request::builder()
-        .uri("/")
+        .uri(at)
         .header(header::HOST, "localhost")
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
@@ -314,19 +356,21 @@ async fn hung_up(watched: &UnixStream) {
 // it, which the session's ping sees to.) A session that leaves says how it ended in its last words, which
 // may still be on their way when it takes nothing more of what the page says: they go on to their end,
 // `last_words` at most, also for a page that takes nothing. And `ended` ends both sides at once, with nothing more
-// said to either; but for those last words, which are of a session that has already let go of the page
+// said to either; but for those last words, which are of a session that has already let go of the page. `goes` is told
+// how many bytes go to the page, as they do
 async fn pass(
     page: Upgraded,
     session: Upgraded,
     watch: UnixStream,
     last_words: Duration,
+    goes: impl Fn(usize),
     ended: impl Future<Output = ()>,
 ) {
     let mut ended = pin!(ended);
     let (mut from_page, mut to_page) = tokio::io::split(TokioIo::new(page));
     let (from_session, mut to_session) = tokio::io::split(TokioIo::new(session));
     let said = async move {
-        let ended = copy(from_session, &mut to_page).await;
+        let ended = copy(from_session, &mut to_page, goes).await;
         if ended == Ended::From {
             // All of it is written: the page is told that nothing more comes
             let _ = to_page.shutdown().await;
@@ -335,7 +379,7 @@ async fn pass(
     };
     let mut said = pin!(said);
     let said_all = tokio::select! {
-        ended = copy(&mut from_page, &mut to_session) => match ended {
+        ended = copy(&mut from_page, &mut to_session, |_| {}) => match ended {
             Ended::From => return, // the page left
             Ended::To => false,
         },
@@ -349,7 +393,7 @@ async fn pass(
     // The session is leaving. What the page still says is taken and dropped, until it goes: a connection
     // closed with something of its unread is reset, and what it has not read yet is lost with that
     tokio::select! {
-        _ = copy(&mut from_page, tokio::io::sink()) => {}
+        _ = copy(&mut from_page, tokio::io::sink(), |_| {}) => {}
         () = async {
             // (with all of it said, or once it is, only the page is waited for)
             if said_all || said.await == Ended::From {
@@ -370,7 +414,7 @@ enum Ended {
 // What `from` says goes to `to` as it comes, until `from` ends or either fails. Nothing more is read
 // until what was read is written: a side that takes its bytes slowly slows the other down, and nothing
 // piles up here
-async fn copy(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin) -> Ended {
+async fn copy(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, goes: impl Fn(usize)) -> Ended {
     let mut buffer = vec![0; BUFFER];
     loop {
         let read = match from.read(&mut buffer).await {
@@ -380,12 +424,13 @@ async fn copy(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin)
         if to.write_all(&buffer[..read]).await.is_err() || to.flush().await.is_err() {
             return Ended::To;
         }
+        goes(read);
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
@@ -403,6 +448,9 @@ pub(crate) mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
+    use crate::desktops::Process;
+    use crate::logins::User;
+    use crate::watch::{USUAL, Wanted, Watches};
 
     // A folder of one test's own, gone with what is in it when the test is: in it, the viewer's folder, and
     // beside that one, where the session listens and a file the page must never get
@@ -513,6 +561,14 @@ pub(crate) mod tests {
 
     // What a browser does to open a WebSocket of the page served at `address`
     async fn page(address: SocketAddr, protocol: Option<&str>) -> (WebSocketStream<TcpStream>, Option<HeaderValue>) {
+        page_unless(address, protocol).await.unwrap()
+    }
+
+    // (an error is that it is not let through)
+    async fn page_unless(
+        address: SocketAddr,
+        protocol: Option<&str>,
+    ) -> Result<(WebSocketStream<TcpStream>, Option<HeaderValue>), String> {
         let mut request = format!("ws://{address}/desktop").into_client_request().unwrap();
         let headers = request.headers_mut();
         headers.insert("Origin", format!("http://{address}").parse().unwrap());
@@ -523,8 +579,9 @@ pub(crate) mod tests {
             headers.insert("Sec-WebSocket-Protocol", protocol.parse().unwrap());
         }
         let stream = TcpStream::connect(address).await.unwrap();
-        let (socket, response) = tokio_tungstenite::client_async(request, stream).await.unwrap();
-        (socket, response.headers().get("Sec-WebSocket-Protocol").cloned())
+        let connected = tokio_tungstenite::client_async(request, stream).await;
+        let (socket, response) = connected.map_err(|error| error.to_string())?;
+        Ok((socket, response.headers().get("Sec-WebSocket-Protocol").cloned()))
     }
 
     // The session's end of the next WebSocket that arrives, which answers with the protocol asked for, and
@@ -543,6 +600,108 @@ pub(crate) mod tests {
         };
         let socket = tokio_tungstenite::accept_hdr_async(stream, hear).await.unwrap();
         (socket, asked.unwrap())
+    }
+
+    // A way to that session for who watches as they want, served on a port of this machine. With the views, for what it
+    // counts
+    async fn serve_watched(session: PathBuf, wanted: Wanted) -> (SocketAddr, Arc<Watches>) {
+        let watches = Arc::new(Watches::default());
+        let (from, desktop) = (IpAddr::from([10, 0, 0, 9]), Process { pid: 1, started: 2 });
+        let opens = crate::listen::From { address: from, counted: from };
+        watches.open("a", User { uid: 1001, name: "ana".to_owned() }, desktop, opens, Instant::now());
+        let views = watches.clone();
+        let watched = async move |request: super::Request| {
+            let (window, _) = views.comes("a", from, wanted).unwrap();
+            connect(&session, HTTP, WAITS, std::future::pending(), To::Watch(window), request).await
+        };
+        (serve(Router::new().route("/desktop", get(watched))).await, watches)
+    }
+
+    // The head of what the next connection asks for, and the connection. (It has to be asked for with nothing after it)
+    async fn asked(listener: &UnixListener) -> (UnixStream, String) {
+        let (mut stream, _) = timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(timeout(Duration::from_secs(10), stream.read_u8()).await.unwrap().unwrap());
+        }
+        (stream, String::from_utf8(head).unwrap().to_ascii_lowercase())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_watches_is_no_page_of_the_desktop() {
+        let folder = Folder::new("watches");
+        let listener = UnixListener::bind(folder.socket()).unwrap();
+        let wanted = Wanted { bits: 300_000, pictures: 10, width: 640 };
+        let (address, watches) = serve_watched(folder.socket(), wanted).await;
+        let session = tokio::spawn(async move {
+            // It is asked first whether it can be, in a way that is nothing to one that knows nothing of it
+            let (mut stream, head) = asked(&listener).await;
+            assert!(head.starts_with("get /watch/1 http/1.1\r\n") && !head.contains("upgrade"), "{head}");
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            let (mut socket, asked) = accept(&listener).await;
+            socket.send(Message::Binary(vec![7; 50_000].into())).await.unwrap();
+            (socket.next().await.unwrap().unwrap(), asked)
+        });
+        // Whatever the browser says that it wants to be
+        let (mut socket, protocol) = page_unless(address, None).await.unwrap();
+        assert_eq!(protocol, None);
+        assert_eq!(socket.next().await.unwrap().unwrap().into_data().len(), 50_000);
+        socket.send(Message::Binary(vec![0].into())).await.unwrap();
+        let (said, asked) = session.await.unwrap();
+        assert_eq!(said.into_data(), vec![0]);
+        assert_eq!(asked.uri(), "/watch/1?bitrate=300000&fps=10&width=640");
+        let takes = watches.all(None, Instant::now())[0].windows[0].2;
+        assert!((400_000..410_000).contains(&takes), "{takes}");
+        // And it is there for as long as it is open
+        drop(socket);
+        let is_gone = async {
+            while !watches.all(None, Instant::now())[0].windows.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), is_gone).await.expect("it is still counted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_browser_calls_who_watches_does_not_go_on() {
+        let folder = Folder::new("watches-as");
+        let listener = UnixListener::bind(folder.socket()).unwrap();
+        let (address, _) = serve_watched(folder.socket(), USUAL).await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let headers = format!("Host: {address}\r\nOrigin: http://{address}\r\nSec-WebSocket-Protocol: alidesk\r\n");
+        let request = format!("GET /desktop HTTP/1.1\r\n{headers}{}\r\n", HANDSHAKE.concat());
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let (mut probe, _) = asked(&listener).await;
+        probe.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+        let (_, head) = asked(&listener).await;
+        assert!(head.contains("upgrade: websocket") && !head.contains("protocol"), "{head}");
+    }
+
+    // It would take them for its page, and give them the desktop
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_of_before_is_not_given_who_watches() {
+        // (the last one hangs up)
+        for answer in ["404 Not Found", "200 OK", ""] {
+            let folder = Folder::new("before");
+            let listener = UnixListener::bind(folder.socket()).unwrap();
+            let (address, _) = serve_watched(folder.socket(), USUAL).await;
+            let session = tokio::spawn(async move {
+                let (mut stream, head) = asked(&listener).await;
+                assert!(!head.contains("upgrade"), "{head}");
+                if !answer.is_empty() {
+                    let answer = format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\n\r\n");
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                }
+                drop(stream);
+                timeout(Duration::from_millis(300), listener.accept()).await.is_err()
+            });
+            let refused = page_unless(address, None).await.err().unwrap();
+            assert!(refused.contains("501"), "{refused}: {answer}");
+            assert!(session.await.unwrap(), "it heard of it: {answer}");
+        }
+        // One that is not there is something else
+        let folder = Folder::new("no-session");
+        assert!(can_be_watched(&folder.socket(), WAITS).await.is_err());
     }
 
     #[tokio::test]
@@ -869,7 +1028,7 @@ pub(crate) mod tests {
             "/desktop",
             get(async move |request: axum::extract::Request| {
                 let mut ended = ends.subscribe();
-                connect(&session, HTTP, WAITS, async move { drop(ended.recv().await) }, request).await
+                connect(&session, HTTP, WAITS, async move { drop(ended.recv().await) }, To::Page, request).await
             }),
         );
         let address = serve(router).await;

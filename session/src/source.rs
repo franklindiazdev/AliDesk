@@ -18,12 +18,12 @@ pub const TICK: Duration = Duration::from_millis(16);
 
 // An app whose window the desktop is not showing (its tab is hidden, the link is stuck, or there is no desktop
 // connected) is still told to draw this often: some apps stop altogether, not just drawing, until they are told
-const SLOWEST_TICK: Duration = Duration::from_secs(1);
+pub const SLOWEST_TICK: Duration = Duration::from_secs(1);
 
-// Whether the app of a window is not to be told yet that it may draw again: nobody sees it (no page is connected, or
-// the one there is does not show it), and it was told not long ago
-pub fn waits(seen: bool, since_told: Duration) -> bool {
-    !seen && since_told < SLOWEST_TICK
+// Whether the app of a window is not to be told yet that it may draw again: it was told not long ago, for who there is
+// to see it (`Page::draws_every`)
+pub fn waits(every: Duration, since_told: Duration) -> bool {
+    since_told < every
 }
 
 // Who has the picture, and does what the page asks: the data of the loop
@@ -73,17 +73,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_app_nobody_sees_is_told_to_draw_once_a_second() {
+    fn an_app_is_told_to_draw_as_often_as_somebody_sees_it() {
         // How many times in 4 seconds
-        let told = |seen: bool| {
+        let told = |every: Duration| {
             let (mut times, mut last) = (0, Duration::ZERO);
             for tick in (1..=250).map(|tick| TICK * tick) {
-                if !waits(seen, tick - last) {
+                if !waits(every, tick - last) {
                     (times, last) = (times + 1, tick);
                 }
             }
             times
         };
-        assert_eq!((told(true), told(false)), (250, 3));
+        assert_eq!((told(Duration::ZERO), told(SLOWEST_TICK)), (250, 3));
+        assert_eq!(told(Duration::from_millis(200)), 19);
     }
 }

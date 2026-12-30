@@ -1192,6 +1192,105 @@ async function by_a_link() {
     return "it says whose desktop it opens and where, and opens it";
 }
 
+// Somebody watches the desktop from another window, as `alidesk view` lets them, while its page goes on with it. What
+// comes to that window is counted here, as the browser gets it, and not as the service says
+const WATCHED_FOR = 10; // seconds
+async function only_watched() {
+    const [first, terminal_at] = [browser.tab, await terminal()];
+    const says = async (...asked) => `${await in_machine(USER, "alidesk", ...asked)}`;
+    const link = (await says("view")).match(/https:\/\/[^/]+(\/view\/[^?\s]+)\?bitrate=150k&fps=5&width=1280\n/);
+    assert.ok(link, "there is no link in what it says");
+    const at = (bits) => `${desktop}${link[1]}?bitrate=${bits}&fps=5&width=640`;
+    // (away from the terminal, which is to be clicked)
+    await browser.opens_window(at("80k"), terminal_at[0] > 650 ? 0 : 800, 480, 500, 400);
+    const watching = browser.tab;
+    await shown("whose desktop it is", `
+        document.querySelector("main")?.innerText.includes("Watch the desktop of ${USER} on alivm")`);
+    await presses("main button");
+    await browser.asks(first);
+    await until("the notice that it is watched", () => browser.at("#watched"));
+    const told = await browser.js(`document.querySelector("#watched").innerText`);
+    assert.equal(told, "Somebody is watching this desktop.");
+    assert.equal(await browser.js("document.title"), "(watched) AliDesk");
+    const is_seen = () => until("the desktop, in the window that watches it", () => is_the_same(first, watching), 20);
+    await is_seen();
+
+    // The desktop is of its page: what is done over there is nothing here
+    person.click(...terminal_at);
+    await arrives("sigue", "in the page that has it");
+    const mouse = await desk.mouse();
+    await browser.shows(watching);
+    await presses("#desktop");
+    person.types("nada");
+    await sleep(1000);
+    assert.deepEqual([await typed(), await desk.mouse()], ["sigue", mouse], "it has some control of the desktop");
+
+    // What it takes with a window where everything changes all the time, and what the service says that it does
+    const moves = ["sh", "-c", "while :; do head -c 3000 /dev/urandom | base64; sleep 0.05; done"];
+    await browser.asks(first);
+    await opens(desk.terminals[0]("moves", moves), '"moves"');
+    await browser.asks(watching);
+    const takes = async (asked) => {
+        await sleep(3000); // (as it begins, all of the desktop is new)
+        browser.came();
+        await sleep(1000 * WATCHED_FOR);
+        const bits = Math.round((browser.came() * 8) / WATCHED_FOR / 1000);
+        const [, number, told, now] = (await says("viewers")).match(/^(\d+) +ana +\S+ +\S+ \S+ +(\S+) +(\d+)k$/m) ?? [];
+        assert.equal(told, `${asked}k`);
+        assert.ok(bits > asked / 4 && bits < asked * 1.1, `it takes ${bits}k and not ${asked}k`);
+        assert.ok(Math.abs(now - bits) < asked / 2, `it takes ${bits}k, and the service says ${now}k`);
+        return [bits, number];
+    };
+    const [few] = await takes(80);
+    // Its address goes on being good, also with something else in it
+    await browser.goes_to(at("400k"));
+    await until("the video again", () => browser.js(`document.querySelector("#said")?.textContent === ""`));
+    const [more, number] = await takes(400);
+    assert.ok(more > 1.5 * few, `with 80k it takes ${few}k, and with 400k ${more}k`);
+    await ends_the_apps();
+    await is_seen();
+
+    // But for nobody else, and not once it is ended
+    const from_another = at("80k").replace("//alivm:", "//127.0.0.1:");
+    assert.equal(`${await run("curl", ["-sk", "-o", "/dev/null", "-w", "%{http_code}", from_another])}`, "410");
+    assert.equal(await says("viewers", "--end", number), `View ${number}, of the desktop of ${USER}, has ended.\n`);
+    await browser.asks(watching);
+    const is_over = `document.querySelector("#said").textContent.startsWith("It is over")`;
+    await until("that it is over", () => browser.js(is_over));
+    await browser.goes_to(at("80k"));
+    await until("that the link is no longer good", () => browser.js(`
+        document.querySelector(".said")?.innerText.startsWith("This link is no longer good")`));
+    assert.doesNotMatch(await says("viewers"), /ana/);
+    await browser.closes(watching);
+    await browser.shows(first);
+    await until("the title as it was", () => browser.js("document.title === 'AliDesk'"));
+    return `it is seen, with no control of it: with 80k it takes ${few}k, and with 400k ${more}k, by the same link`;
+}
+
+// Whether the picture in the page of one tab, which watches, is what there is in the other, but for what is lost of it:
+// both as few squares, by how light each is. And there is something in it
+async function is_the_same(desktop_in, watched_in) {
+    await browser.asks(desktop_in);
+    const picture = (await browser.shows_now()).toString("base64");
+    await browser.asks(watched_in);
+    const [apart, spread] = await browser.js(`(async () => {
+        const picture = Object.assign(new Image(), { src: "data:image/png;base64,${picture}" });
+        await picture.decode();
+        const [seen, is] = [document.querySelector("#desktop"), picture].map((of) => {
+            const context = new OffscreenCanvas(64, 40).getContext("2d", { willReadFrequently: true });
+            context.imageSmoothingQuality = "high";
+            context.drawImage(of, 0, 0, 64, 40);
+            const { data } = context.getImageData(0, 0, 64, 40);
+            return Array.from({ length: 64 * 40 }, (_, n) => (data[4 * n] + data[4 * n + 1] + data[4 * n + 2]) / 3);
+        });
+        const mean = (all) => all.reduce((sum, one) => sum + one) / all.length;
+        const apart = (from) => mean(is.map((light, n) => Math.abs(light - from(n))));
+        const middle = mean(is);
+        return [apart((n) => seen[n]), apart(() => middle)];
+    })()`);
+    return spread > 5 && apart < spread / 4 && apart < 10;
+}
+
 const all = {
     sound,
     microphone: the_microphone,
@@ -1226,6 +1325,7 @@ const all = {
         "connection dead": connection_dead,
         "nobody there": nobody_there,
         "by a link": by_a_link,
+        "view, with no control of it": only_watched,
     }),
 };
 if (KIND === "gnome") Object.assign(all, { "menu of GNOME": menu_of_gnome, "webcam, in GNOME's Camera": camera_of_gnome });

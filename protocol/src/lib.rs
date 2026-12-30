@@ -10,10 +10,11 @@
 // and a new version of AliDesk may be installed meanwhile, whose page is the one that is loaded from then on.
 // `VERSION` is how that page knows, by the first message it hears (`ToDesktop::Hello`), which every version
 // says the same way: it goes no further, and says so
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 // Changes with any change to the messages, or to when each is said
-pub const VERSION: u16 = 17;
+pub const VERSION: u16 = 18;
 
 // The compositor is never silent for longer than this on the connection of the windows: with nothing else to
 // say it says it is still there (`ToDesktop::StillHere`). A page that hears nothing for much longer has lost
@@ -193,7 +194,40 @@ pub enum ToDesktop {
     // The browser did not take the file with that name, and its copy failed: it never asked for it, or let go of it as it
     // began to come. Some look first at whether a site may download several files, or ask it, and are told no
     FileNotTaken { name: String },
+    // The desktop is being watched in that many windows of other browsers (`ToWatcher`). Said when it changes, and to a
+    // desktop that connects while it is
+    Watched { by: u32 },
 }
+
+// From the compositor to who watches the desktop from another browser, with no control of it, on a connection of its
+// own (`WATCH_PATH`). It is what the desktop looks like, small, as a video that never takes more than so many bits a
+// second
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToWatcher {
+    // The pictures that come after this are of another video, the first of which needs no other: what a browser decodes
+    // it with (`h264_codec`), and how big it is, in pixels
+    Video { codec: String, width: u32, height: u32 },
+    // The next picture of it, in H.264 (Annex B). `key`: it needs no other
+    Picture { key: bool, data: Vec<u8> },
+    // There was nothing else to say for a while (`STILL_HERE_EVERY`): nothing moves in the desktop
+    StillHere,
+}
+
+// All that a watcher says, once for each `Picture` that it has shown. Whatever else it says is not heard, and ends its
+// connection
+pub const SHOWN: [u8; 1] = [0];
+
+// What a watcher asks for as it connects, by a WebSocket too, but at this address and not by a subprotocol. A
+// compositor from before there were any takes whatever asks for a WebSocket for a desktop, and would give it the place
+// of the one there is. So whoever is to connect one asks for this address first, with no WebSocket: only one that has
+// it says yes. Its number changes with any change to `ToWatcher`, or to what the address has
+pub const WATCH_PATH: &str = "/watch/1";
+
+// What the address has then, as `?bitrate=N&fps=N&width=N`: how many bits a second the video may take, how many
+// pictures it has in one at the most, and how many pixels wide it is, if the desktop is as wide
+pub const WATCH_BITS: RangeInclusive<u32> = 20_000..=20_000_000;
+pub const WATCH_PICTURES: RangeInclusive<u32> = 1..=30;
+pub const WATCH_WIDTH: RangeInclusive<u32> = 160..=3840;
 
 // From the desktop to the compositor
 #[derive(Clone, Debug, PartialEq)]
@@ -604,10 +638,11 @@ pub fn is_video(message: &[u8]) -> bool {
     message.first() == Some(&4) && message.get(ENCODING).is_some_and(|encoding| matches!(encoding, 2 | 3))
 }
 
-// Is this message, as it arrived, one of the files that go to the browser or come from it (`TakesFiles`, `File`,
-// `FileNotTaken`)? Told without taking it in: the browser is to hear of them at once, while others wait their turn
-pub fn is_of_files(message: &[u8]) -> bool {
-    matches!(message.first(), Some(21..=23))
+// Is this message, as it arrived, one that the browser is to hear of at once, while others wait their turn? Those of
+// the files that go to it or come from it (`TakesFiles`, `File`, `FileNotTaken`), and who watches the desktop
+// (`Watched`). Told without taking it in
+pub fn is_for_the_browser(message: &[u8]) -> bool {
+    matches!(message.first(), Some(21..=24))
 }
 
 // Where a frame says how it travels: after its number, its window, its size, its rectangle and its time
@@ -808,6 +843,10 @@ impl ToDesktop {
                 bytes.push(23);
                 put_bytes(&mut bytes, name.as_bytes());
             }
+            ToDesktop::Watched { by } => {
+                bytes.push(24);
+                bytes.extend(by.to_le_bytes());
+            }
         }
         bytes
     }
@@ -870,6 +909,51 @@ impl ToDesktop {
             21 => ToDesktop::TakesFiles,
             22 => ToDesktop::File { id: reader.file_id()? },
             23 => ToDesktop::FileNotTaken { name: reader.file_name()? },
+            24 => ToDesktop::Watched { by: reader.u32()? },
+            _ => return Err(Error::Unknown),
+        };
+        reader.end()?;
+        Ok(message)
+    }
+}
+
+impl ToWatcher {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match self {
+            ToWatcher::Video { codec, width, height } => {
+                bytes.push(0);
+                put_bytes(&mut bytes, codec.as_bytes());
+                bytes.extend(width.to_le_bytes());
+                bytes.extend(height.to_le_bytes());
+            }
+            ToWatcher::Picture { key, data } => {
+                bytes.extend([1, *key as u8]);
+                put_bytes(&mut bytes, data);
+            }
+            ToWatcher::StillHere => bytes.push(2),
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<ToWatcher, Error> {
+        let mut reader = Reader(bytes);
+        let message = match reader.u8()? {
+            0 => {
+                let (codec, width, height) = (reader.text()?, reader.u32()?, reader.u32()?);
+                if ![width, height].iter().all(|side| (1..=MAX_SIDE).contains(side)) {
+                    return Err(Error::Size);
+                }
+                ToWatcher::Video { codec, width, height }
+            }
+            1 => {
+                let (key, data) = (reader.bool()?, reader.bytes()?.to_vec());
+                if data.is_empty() {
+                    return Err(Error::Pixels);
+                }
+                ToWatcher::Picture { key, data }
+            }
+            2 => ToWatcher::StillHere,
             _ => return Err(Error::Unknown),
         };
         reader.end()?;
@@ -1416,6 +1500,8 @@ mod tests {
             ToDesktop::TakesFiles,
             ToDesktop::File { id: "0123456789abcdef0123456789abcdef".to_owned() },
             ToDesktop::FileNotTaken { name: "año 😀.pdf".to_owned() },
+            ToDesktop::Watched { by: 0 },
+            ToDesktop::Watched { by: u32::MAX },
             ToDesktop::WindowOpened { window: 7, title: "Calculadora — ñ 🧮".to_owned(), title_bar: false },
             ToDesktop::WindowOpened { window: 8, title: String::new(), title_bar: true },
             ToDesktop::WindowTitle { window: 7, title: String::new() },
@@ -1474,6 +1560,30 @@ mod tests {
         let held = [ToCompositor::PointerHeld { window: Some(7) }, ToCompositor::PointerHeld { window: None }];
         for message in held.into_iter().chain([ToCompositor::PointerMoved { x: -1.5, y: 320.25 }]) {
             assert_eq!(ToCompositor::decode(&message.encode()), Ok(message));
+        }
+    }
+
+    #[test]
+    fn what_a_watcher_is_told_survives_the_trip() {
+        let told = [
+            ToWatcher::Video { codec: "avc1.64001F".to_owned(), width: 1280, height: 720 },
+            ToWatcher::Picture { key: true, data: vec![0, 0, 0, 1, 0x67, 1, 2, 3] },
+            ToWatcher::Picture { key: false, data: vec![9] },
+            ToWatcher::StillHere,
+        ];
+        for message in told {
+            let bytes = message.encode();
+            assert_eq!(ToWatcher::decode(&bytes), Ok(message));
+            // Neither cut nor with something else after it, nor taken for a part of a long one
+            assert!(ToWatcher::decode(&bytes[..bytes.len() - 1]).is_err());
+            assert_eq!(ToWatcher::decode(&[&bytes[..], &[0]].concat()), Err(Error::Long));
+            assert!(![A_PART, LAST_PART].contains(&bytes[0]));
+        }
+        assert_eq!(ToWatcher::decode(&[3]), Err(Error::Unknown));
+        let refused = |message: ToWatcher| ToWatcher::decode(&message.encode());
+        assert_eq!(refused(ToWatcher::Picture { key: true, data: Vec::new() }), Err(Error::Pixels));
+        for [width, height] in [[0, 720], [1280, 0], [MAX_SIDE + 1, 720]] {
+            assert_eq!(refused(ToWatcher::Video { codec: String::new(), width, height }), Err(Error::Size));
         }
     }
 
@@ -1750,11 +1860,13 @@ mod tests {
     }
 
     #[test]
-    fn what_is_said_of_files_is_told_apart_before_it_is_taken_in() {
-        let of_files = [ToDesktop::TakesFiles, ToDesktop::File { id: "0".repeat(FILE_ID) }, ToDesktop::FileNotTaken { name: "a".to_owned() }];
-        assert!(of_files.iter().all(|message| is_of_files(&message.encode())));
+    fn what_the_browser_is_to_hear_at_once_is_told_apart_before_it_is_taken_in() {
+        let not_taken = ToDesktop::FileNotTaken { name: "a".to_owned() };
+        let file = ToDesktop::File { id: "0".repeat(FILE_ID) };
+        let at_once = [ToDesktop::TakesFiles, file, not_taken, ToDesktop::Watched { by: 1 }];
+        assert!(at_once.iter().all(|message| is_for_the_browser(&message.encode())));
         let others = [ToDesktop::StillHere, ToDesktop::Hello { version: VERSION }, ToDesktop::PointerWanted { window: 21, wanted: true }];
-        assert!(!others.iter().any(|message| is_of_files(&message.encode())) && !is_of_files(&[]));
+        assert!(!others.iter().any(|message| is_for_the_browser(&message.encode())) && !is_for_the_browser(&[]));
     }
 
     #[test]

@@ -9,8 +9,9 @@
 // A desktop opens three connections, each asking for a protocol of its own when it opens it: the one of
 // the windows (`WINDOWS_PROTOCOL`, or none), one for sound (`SOUND_PROTOCOL`, src/sound.rs) and one for the
 // camera (`CAMERA_PROTOCOL`, src/camera.rs). It says there too which page it is of, and whether it had one
-// before (`Opener`): what comes of that is not for here to say (page/pages.rs). Who may open them
-// is told by what the kernel says of who is at the other end of the socket: one that may not is dropped
+// before (`Opener`): what comes of that is not for here to say (page/pages.rs). Who only watches the desktop opens one,
+// at an address of its own, and says nothing on it but that it has shown what it was sent (src/watch.rs). Who may open
+// them is told by what the kernel says of who is at the other end of the socket: one that may not is dropped
 // before anything is read from it. What connects may ask for something of a file instead, by a head that is no WebSocket's
 // (src/files.rs). Each WebSocket is kept from going silent, with a ping every `PING_EVERY`; and as a browser
 // says nothing to its page of those, the one of the windows says something every `STILL_HERE_EVERY` too, for the page
@@ -33,8 +34,8 @@ use std::time::Duration;
 use futures_util::future::Either;
 use futures_util::{SinkExt, StreamExt};
 use remote_protocol::{
-    AGAIN_PROTOCOL, CAMERA_PROTOCOL, CLOSED_ENDED, CLOSED_TAKEN, MAX_PAGE, PAGE_PROTOCOL, Parts, SOUND_PROTOCOL,
-    STILL_HERE_EVERY, ToCompositor, ToDesktop, WINDOWS_PROTOCOL,
+    AGAIN_PROTOCOL, CAMERA_PROTOCOL, CLOSED_ENDED, CLOSED_TAKEN, MAX_PAGE, PAGE_PROTOCOL, Parts, SHOWN, SOUND_PROTOCOL,
+    STILL_HERE_EVERY, ToCompositor, ToDesktop, ToWatcher, WINDOWS_PROTOCOL,
 };
 use smithay::reexports::calloop::channel::Sender;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -47,10 +48,11 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 use crate::files::request::{self, Asked};
 use crate::files::{ASKED_WITHIN, Files};
+use crate::watch::Wanted;
 
 // Each connection of a desktop has its number: what arrives late from one that is gone is told apart
 pub type DesktopId = u64;
@@ -151,6 +153,7 @@ pub enum Kind {
     Windows, // `WINDOWS_PROTOCOL`, or none
     Sound,   // `SOUND_PROTOCOL`
     Camera,  // `CAMERA_PROTOCOL`
+    Watch(Wanted), // none of a page: who is there only watches the desktop, that way (watch.rs). Told by its address
 }
 
 // Whose a connection is, as it says when it is opened
@@ -173,6 +176,9 @@ const UNHEARD_PINGS: u32 = 3;
 // the service can open one and say nothing
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
 const WAITING_TO_SAY: usize = 16;
+
+// The most that who only watches may say at once, in bytes: it is one, or the reason of a close
+const SAID_BY_A_WATCHER: usize = 1 << 10;
 
 // How long each of those is, for a connection
 #[derive(Clone, Copy)]
@@ -197,6 +203,7 @@ const TAKE_AGAIN: Duration = Duration::from_millis(100);
 pub enum FromDesktop {
     Connected { desktop: DesktopId, queue: ToDesktopQueue, kind: Kind, opener: Opener },
     Message { desktop: DesktopId, message: ToCompositor },
+    Shown { desktop: DesktopId }, // one who watches has shown a picture it was sent
     Disconnected { desktop: DesktopId },
 }
 
@@ -513,10 +520,17 @@ async fn serve(
     let accepts = async {
         let (asked, before) = request::head(&mut stream).await.ok()?;
         stream.before = before;
-        if asked != Asked::WebSocket {
-            return Some(Either::Right((asked, stream)));
-        }
-        tokio_tungstenite::accept_hdr_async(stream, hears).await.ok().map(Either::Left)
+        let (socket, watches) = match asked {
+            Asked::WebSocket => (tokio_tungstenite::accept_hdr_async(stream, hears).await, None),
+            // Whatever else it says of itself is not looked at: it is no page
+            Asked::Watch(wanted) => {
+                let most = Some(SAID_BY_A_WATCHER);
+                let short = WebSocketConfig::default().max_message_size(most).max_frame_size(most);
+                (tokio_tungstenite::accept_async_with_config(stream, Some(short)).await, Some(Kind::Watch(wanted)))
+            }
+            _ => return Some(Either::Right((asked, stream))),
+        };
+        Some(Either::Left((socket.ok()?, watches)))
     };
     let accepted = tokio::select! {
         accepted = tokio::time::timeout(times.handshake_within, accepts) => accepted,
@@ -525,8 +539,11 @@ async fn serve(
     };
     drop(unsaid);
     let socket = match accepted {
-        Ok(Some(Either::Left(socket))) => socket,
-        // Of a file. That the desktop ends cuts it
+        Ok(Some(Either::Left((socket, watches)))) => {
+            kind = watches.unwrap_or(kind);
+            socket
+        }
+        // Of a file, or whether it can be watched. That the desktop ends cuts it
         Ok(Some(Either::Right((asked, stream)))) => {
             return tokio::select! {
                 _ = files.attend(asked, stream) => {}
@@ -543,6 +560,12 @@ async fn serve(
         return; // the compositor is gone
     }
 
+    // What its page is told while there is nothing else to say, if it is told something
+    let still_here = match kind {
+        Kind::Windows => Some(ToDesktop::StillHere.encode()),
+        Kind::Watch(_) => Some(ToWatcher::StillHere.encode()),
+        Kind::Sound | Kind::Camera => None,
+    };
     // Until the desktop ends, the compositor drops its queue (another desktop took its place) or it
     // can't be written. With a ping when it is time for one, whatever else is said: see `PING_EVERY`. True if it
     // was closed from here, with the code that says why
@@ -562,8 +585,8 @@ async fn serve(
                     Some(part) => Message::Binary(part.into()),
                     None => break Some(CLOSED_TAKEN),
                 },
-                _ = tokio::time::sleep_until(still_here_at), if kind == Kind::Windows => {
-                    Message::Binary(ToDesktop::StillHere.encode().into())
+                _ = tokio::time::sleep_until(still_here_at), if still_here.is_some() => {
+                    Message::Binary(still_here.clone().unwrap_or_default().into())
                 }
             };
             let is_heard = message.is_binary();
@@ -589,6 +612,16 @@ async fn serve(
             }
             // Pings are answered by the library, and the answers to this end's are nothing to act on
             let Message::Binary(bytes) = message else { continue };
+            if let Kind::Watch(_) = kind {
+                if bytes[..] != SHOWN {
+                    eprintln!("Who watches the desktop said what is not for them to say: closing their connection");
+                    break;
+                }
+                if events.send(FromDesktop::Shown { desktop }).is_err() {
+                    break; // the compositor is gone
+                }
+                continue;
+            }
             match ToCompositor::decode(&bytes) {
                 // (which knows whose it hears. With no sound here there is nobody to hear it)
                 Ok(message @ ToCompositor::Microphone { .. }) => {
@@ -776,6 +809,115 @@ mod tests {
         assert_eq!(asked_for(&["windows", "page."]).2, Opener::default());
         assert_eq!(asked_for(&["windows", "page.again.page.~!"]).2, of("again.page.~!", false));
         assert_eq!(asked_for(&["windows", &format!("page.{}", "x".repeat(5000))]).2, of(&"x".repeat(MAX_PAGE), false));
+    }
+
+    // One who watches, as the service connects it
+    async fn watches(socket: &Path) -> Connection {
+        let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let at = "ws://localhost/watch/1?bitrate=150000&fps=5&width=640";
+        tokio_tungstenite::client_async(at, stream).await.unwrap().0
+    }
+
+    #[test]
+    fn who_watches_is_told_by_the_address() {
+        let mut session = listening("watch");
+        let browser = client();
+        let mut watcher = browser.block_on(async {
+            let mut watcher = watches(&session.socket).await;
+            for _ in 0..2 {
+                watcher.send(Message::Binary(SHOWN.to_vec().into())).await.unwrap();
+            }
+            watcher
+        });
+        let heard = hear(&mut session.heard, 3);
+        let [
+            FromDesktop::Connected { desktop, queue, kind, opener },
+            FromDesktop::Shown { desktop: first },
+            FromDesktop::Shown { desktop: second },
+        ] = &heard[..]
+        else {
+            panic!("not one who watches, and what it was shown");
+        };
+        assert_eq!(*kind, Kind::Watch(Wanted { bits: 150_000, pictures: 5, width: 640 }));
+        assert!(first == desktop && second == desktop && *opener == Opener::default());
+        queue.send(vec![7, 7]).unwrap();
+        let told = browser.block_on(watcher.next()).unwrap().unwrap();
+        assert_eq!(told.into_data().to_vec(), [7, 7]);
+    }
+
+    // It would have the desktop if it could be a page by saying so
+    #[test]
+    fn who_watches_is_no_page_whatever_else_it_says() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut session = listening("watch-page");
+        let browser = client();
+        let _connection = browser.block_on(async {
+            let mut asks = tokio::net::UnixStream::connect(&session.socket).await.unwrap();
+            let said = "GET /watch/1?bitrate=150000&fps=5&width=640 HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+                Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\
+                Sec-WebSocket-Protocol: windows, page.6f1c, again\r\n\r\n";
+            asks.write_all(said.as_bytes()).await.unwrap();
+            let mut answer = [0; 12];
+            asks.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"HTTP/1.1 101");
+            asks
+        });
+        let heard = hear(&mut session.heard, 1);
+        let [FromDesktop::Connected { kind: Kind::Watch(_), opener, .. }] = &heard[..] else { panic!("it is a page") };
+        assert_eq!(*opener, Opener::default());
+    }
+
+    // Its page has as little to go by as that of the desktop, when nothing moves in it
+    #[test]
+    fn who_watches_is_told_that_it_is_still_there() {
+        let times = Times { still_here_every: Duration::from_millis(50), ..TIMES };
+        let session = listening_timed("watch-still", times);
+        client().block_on(async {
+            let mut watcher = watches(&session.socket).await;
+            for _ in 0..2 {
+                let heard = tokio::time::timeout(Duration::from_secs(5), watcher.next()).await;
+                let Ok(Some(Ok(Message::Binary(said)))) = heard else { panic!("it is told nothing: {heard:?}") };
+                assert_eq!(ToWatcher::decode(&said), Ok(ToWatcher::StillHere));
+            }
+        });
+    }
+
+    // Nothing that it says does anything in the desktop, whatever it is
+    #[test]
+    fn who_watches_can_say_nothing_else() {
+        let types = ToCompositor::Text { text: "rm".to_owned() }.encode();
+        for said in [types, ToCompositor::ShowsVideo.encode(), vec![0, 0], Vec::new(), vec![0; 1 << 20]] {
+            let mut session = listening("watch-says");
+            let browser = client();
+            let mut watcher = browser.block_on(async {
+                let mut watcher = watches(&session.socket).await;
+                // (it may be closed before all of a long one has left)
+                let _ = watcher.send(Message::Binary(said.clone().into())).await;
+                watcher
+            });
+            let heard = hear(&mut session.heard, 2);
+            let came_and_went = matches!(heard[..], [FromDesktop::Connected { .. }, FromDesktop::Disconnected { .. }]);
+            assert!(came_and_went, "{}", said.len());
+            let is_over = async { while let Some(Ok(_)) = watcher.next().await {} };
+            let within = async { tokio::time::timeout(Duration::from_secs(5), is_over).await };
+            browser.block_on(within).expect("it goes on");
+        }
+    }
+
+    // Whoever is to connect one asks first, as a session from before there were any would take it for a page
+    #[test]
+    fn it_says_that_it_can_be_watched() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let session = listening("watch-asks");
+        client().block_on(async {
+            for (path, status) in [("/watch/1", "204 No Content"), ("/watch/2", "404 Not Found")] {
+                let mut asks = tokio::net::UnixStream::connect(&session.socket).await.unwrap();
+                asks.write_all(format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes()).await.unwrap();
+                let mut answer = String::new();
+                asks.read_to_string(&mut answer).await.unwrap();
+                assert!(answer.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{answer}");
+            }
+        });
     }
 
     // The service asks for one by a connection of its own, with a head that is no WebSocket's

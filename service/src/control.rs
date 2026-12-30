@@ -1,6 +1,7 @@
-// What `alidesk link`, `list` and `stop` are: what is asked of the service from a terminal of the machine, with both ends
-// of it. It goes through a socket that anybody in the machine can connect to. Who asks is who the kernel says that
-// connected, and nothing they say changes that. Each way goes one line of JSON, and then it is over.
+// What `alidesk link`, `view`, `viewers`, `list` and `stop` are: what is asked of the service from a terminal of the
+// machine, with both ends of it. It goes through a socket that anybody in the machine can connect to. Who asks is who
+// the kernel says that connected, and nothing they say changes that. Each way goes one line of JSON, and then it is
+// over.
 //
 // So anybody can also connect to say nothing, or a lot, as often as they want. Each user has so many connections at once
 // and no more, with little time and little room to say what they want: who waits, waits for their own
@@ -23,10 +24,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, timeout_at};
 
 use crate::desktops::{Process, Running};
+use crate::front::{WAITS, can_be_watched};
 use crate::listen::{Rarely, wait_out};
 use crate::logins::{LINKS, User};
 use crate::site::Site;
-use crate::{OwnPlaces, Settings, printable};
+use crate::watch::{USUAL, short};
+use crate::{OwnPlaces, Settings, log, printable};
 use who::Who;
 
 // Where it is, on a machine where AliDesk is installed
@@ -39,6 +42,9 @@ pub enum Request {
     Link, // for who asks
     List,
     Stop { user: String },
+    View { user: Option<String> }, // whose desktop is to be watched. None: that of who asks
+    Viewers,
+    End { number: u32 }, // of a view
 }
 
 // (it has no `Debug`, nor does what is in it: a link is for who asked for it, and nothing else is to write it)
@@ -47,7 +53,10 @@ enum Answer {
     Link(Link),
     List(Vec<Desktop>),
     Stopped(String), // whose it was
-    No(String),      // why, as it is told
+    View(Link),      // to watch it, and not to log in
+    Viewers(Vec<Viewer>),
+    Ended(u32, String), // the view that was, and whose desktop it was of
+    No(String),         // why, as it is told
 }
 
 #[derive(Deserialize, Serialize)]
@@ -68,6 +77,16 @@ struct Desktop {
     desktop: String,
     since: String,
     from: Vec<IpAddr>, // where it is being looked at
+}
+
+// A window where a desktop is being watched, or a view that has none
+#[derive(Deserialize, Serialize)]
+struct Viewer {
+    number: u32,
+    user: String, // whose desktop it is
+    from: IpAddr,
+    since: String,
+    takes: Option<(u32, u64)>, // how many bits a second it asked for, and how many it takes now. None: it is no window
 }
 
 // How long what is asked may be, in bytes
@@ -178,7 +197,76 @@ impl Control {
             Request::List => only_root("list"),
             Request::Stop { user } if who.user.uid == 0 => self.stop(user).await,
             Request::Stop { user } => only_root(&format!("stop {user}")),
+            Request::View { user } => match user.filter(|user| *user != who.user.name) {
+                Some(user) if who.user.uid != 0 => only_root(&format!("view {user}")),
+                user => self.view(who, user).await,
+            },
+            Request::Viewers => Answer::Viewers(self.viewers(seen_by(&who))),
+            Request::End { number } => self.ends_view(who, number),
         }
+    }
+
+    // A link to watch the desktop of that user, or of who asks if it is none of another
+    async fn view(&self, who: Who, of: Option<String>) -> Answer {
+        let all = self.site.desktops.all();
+        let running = match &of {
+            Some(user) => all.into_iter().find(|running| running.user == *user),
+            None if who.user.uid == 0 => {
+                return Answer::No("Say whose desktop it is: sudo alidesk view USER".to_owned());
+            }
+            None if !who.may_log_in => return Answer::No(format!("{} can't log in to AliDesk", who.user.name)),
+            None => all.into_iter().find(|running| running.uid == who.user.uid),
+        };
+        let Some(running) = running else {
+            let own = "You have no desktop open. alidesk link gives an address that opens it.";
+            return Answer::No(of.map_or(own.to_owned(), |user| format!("{user} has no desktop open.")));
+        };
+        let user = running.user;
+        match can_be_watched(&self.site.desktops.socket(running.uid), WAITS).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let once = "It can be watched once it is closed and opened again.";
+                return Answer::No(format!("The desktop of {user} was opened with an older AliDesk. {once}"));
+            }
+            Err(why) => return Answer::No(format!("The desktop of {user} does not answer: {why}")),
+        }
+        let whose = User { uid: running.uid, name: user.clone() };
+        let Some(token) = self.site.links_to_watch.make(whose, Instant::now()) else {
+            let too_many = "that were not used yet, the most there may be. Each is good for one minute";
+            return Answer::No(format!("There are {LINKS} links to watch the desktop of {user} {too_many}"));
+        };
+        Answer::View(self.link_with(token, user))
+    }
+
+    // Who watches the desktop of that user, or any if it is none: each window, and the views that have none
+    fn viewers(&self, of: Option<u32>) -> Vec<Viewer> {
+        let mut viewers = Vec::new();
+        for view in self.site.watches.all(of, Instant::now()) {
+            // (one of a desktop that is no more is not found out until somebody comes to it. When it can't be known, it
+            // is told as it was)
+            if self.site.desktops.opener(view.of.uid).is_ok_and(|opener| opener != Some(view.desktop)) {
+                self.site.watches.is_over(&view.link);
+                continue;
+            }
+            let since = on_the_clock(view.since);
+            let told = |from, takes| {
+                Viewer { number: view.number, user: view.of.name.clone(), from, since: since.clone(), takes }
+            };
+            if view.windows.is_empty() {
+                viewers.push(told(view.from, None));
+            }
+            viewers.extend(view.windows.iter().map(|(from, asked, now)| told(*from, Some((asked.bits, *now)))));
+        }
+        viewers
+    }
+
+    fn ends_view(&self, who: Who, number: u32) -> Answer {
+        let Some(of) = self.site.watches.end(number, seen_by(&who)) else {
+            return Answer::No(format!("There is no view {number}. The ones there are: alidesk viewers"));
+        };
+        let (whose, by) = (printable(&of.name), printable(&who.user.name));
+        log(format!("The desktop of {whose} is not watched any more in view {number}: {by} ended it"));
+        Answer::Ended(number, of.name)
     }
 
     fn link(&self, Who { user, may_log_in }: Who) -> Answer {
@@ -190,15 +278,19 @@ impl Control {
             let too_many = "links that were not used yet, the most there may be. Each is good for one minute";
             return Answer::No(format!("{name} has {LINKS} {too_many}"));
         };
-        Answer::Link(Link {
+        Answer::Link(self.link_with(token, name))
+    }
+
+    fn link_with(&self, token: String, user: String) -> Link {
+        Link {
             token,
-            user: name,
+            user,
             url: self.settings.url.clone(),
             at: self.settings.at(),
             machine: self.site.machine.clone(),
             port: self.settings.port,
             fingerprint: self.fingerprint.clone(),
-        })
+        }
     }
 
     fn list(&self) -> Vec<Desktop> {
@@ -270,6 +362,11 @@ impl Control {
     }
 }
 
+// Whose views somebody is told of and may end: those of their own desktop, or all of them if it is root
+fn seen_by(who: &Who) -> Option<u32> {
+    (who.user.uid != 0).then_some(who.user.uid)
+}
+
 // What is asked on a connection, if it is anything, and no longer than it may be
 async fn read(stream: &mut UnixStream) -> Option<Request> {
     let mut line = Vec::new();
@@ -317,7 +414,7 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-// Asks that of the service, and tells what it answers: all there is to `alidesk link`, `list` and `stop`
+// Asks that of the service, and tells what it answers: all there is to `alidesk link` and the rest
 pub fn asks(request: &Request) -> ExitCode {
     let ssh = std::env::var("SSH_CONNECTION").ok();
     match ask(Path::new(SOCKET), request).and_then(|answer| told(&answer, ssh.as_deref())) {
@@ -357,8 +454,17 @@ fn ask(socket: &Path, request: &Request) -> Result<Answer, String> {
 fn told(answer: &Answer, ssh: Option<&str>) -> Result<String, String> {
     match answer {
         Answer::Link(link) => Ok(link.told(ssh)),
-        Answer::List(desktops) => Ok(in_columns(desktops)),
+        Answer::List(desktops) => {
+            Ok(in_columns(desktops.iter().map(Desktop::told), ["USER", "DESKTOP", "SINCE", "CONNECTED"]))
+        }
         Answer::Stopped(user) => Ok(format!("The desktop of {} has ended.\n", printable(user))),
+        Answer::View(link) => Ok(link.told_to_watch(ssh)),
+        Answer::Viewers(viewers) => {
+            Ok(in_columns(viewers.iter().map(Viewer::told), ["VIEW", "DESKTOP", "FROM", "SINCE", "ASKED", "NOW"]))
+        }
+        Answer::Ended(number, user) => {
+            Ok(format!("View {number}, of the desktop of {}, has ended.\n", printable(user)))
+        }
         Answer::No(why) => Err(printable(why)),
     }
 }
@@ -368,12 +474,25 @@ impl Link {
         let address = printable(&self.address(ssh));
         let mut told = format!("{address}/link/{}\n", printable(&self.token));
         told += &format!("Good once, for one minute, for {}.\n", printable(&self.user));
-        if let Some(fingerprint) = &self.fingerprint {
-            told += "The browser will say it does not know the certificate. It is the right one if its SHA-256 \
-                     fingerprint is\n";
-            told += &format!("{}\n", printable(fingerprint));
-        }
-        told
+        told + &self.certificate()
+    }
+
+    // The same, of one that only lets it be watched. What it may take is written in it, to be changed
+    fn told_to_watch(&self, ssh: Option<&str>) -> String {
+        let address = printable(&self.address(ssh));
+        let mut told = format!("{address}/view/{}?{}\n", printable(&self.token), USUAL.written());
+        let whose = printable(&self.user);
+        told += &format!("Good once, for one minute, to watch the desktop of {whose} with no control of it.\n");
+        told += "How much of the network it may take is in the address (bitrate), and also its pictures a second (fps) \
+                 and its width in\npixels. They can be changed there at any time, with no other link.\n";
+        told + &self.certificate()
+    }
+
+    // What the browser will say of the certificate, if it was made here
+    fn certificate(&self) -> String {
+        let Some(fingerprint) = &self.fingerprint else { return String::new() };
+        let is_right = "It is the right one if its SHA-256 fingerprint is";
+        format!("The browser will say it does not know the certificate. {is_right}\n{}\n", printable(fingerprint))
     }
 
     // Where the browser is to go. If the service is at every address of this machine, the one that they came to over SSH,
@@ -397,24 +516,46 @@ pub fn address(url: Option<&str>, at: Option<IpAddr>, machine: &str, port: u16) 
     }
 }
 
-fn in_columns(desktops: &[Desktop]) -> String {
-    let mut rows = vec![["USER", "DESKTOP", "SINCE", "CONNECTED"].map(str::to_owned)];
-    for Desktop { user, desktop, since, from } in desktops {
-        let from: Vec<String> = from.iter().map(IpAddr::to_string).collect();
+impl Desktop {
+    fn told(&self) -> [String; 4] {
+        let from: Vec<String> = self.from.iter().map(IpAddr::to_string).collect();
         let connected = if from.is_empty() { "no".to_owned() } else { format!("yes, from {}", from.join(" and ")) };
-        rows.push([printable(user), printable(desktop), printable(since), connected]);
+        [printable(&self.user), printable(&self.desktop), printable(&self.since), connected]
     }
+}
+
+impl Viewer {
+    fn told(&self) -> [String; 6] {
+        let (asked, now) = match self.takes {
+            Some((asked, now)) => (short(asked.into()), short(now)),
+            None => ("-".to_owned(), "no window open".to_owned()),
+        };
+        let (number, from) = (self.number.to_string(), self.from.to_string());
+        [number, printable(&self.user), from, printable(&self.since), asked, now]
+    }
+}
+
+// Those rows, under those names, each column as wide as what is in it
+fn in_columns<const COLUMNS: usize>(
+    told: impl Iterator<Item = [String; COLUMNS]>,
+    names: [&str; COLUMNS],
+) -> String {
+    let rows: Vec<[String; COLUMNS]> = std::iter::once(names.map(str::to_owned)).chain(told).collect();
     let widest = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
     // (a name is seldom shorter than that)
-    let (users, kinds, times) = (widest(0).max(5), widest(1), widest(2));
-    let line = |[user, desktop, since, connected]: &[String; 4]| {
-        format!("{user:users$}  {desktop:kinds$}  {since:times$}  {connected}\n")
+    let widths: [usize; COLUMNS] = std::array::from_fn(|column| widest(column).max(if column == 0 { 5 } else { 0 }));
+    let line = |row: &[String; COLUMNS]| {
+        let cells: Vec<String> = row.iter().zip(widths).map(|(cell, width)| format!("{cell:width$}")).collect();
+        format!("{}\n", cells.join("  ").trim_end())
     };
     rows.iter().map(line).collect()
 }
 
 #[cfg(test)]
 mod tests {
+    mod views;
+
+    use std::net::Ipv4Addr;
     use std::os::unix::fs::{FileTypeExt, symlink};
     use std::pin::Pin;
     use std::process::{Command, Stdio};
@@ -492,6 +633,8 @@ mod tests {
                 desktops: Desktops::new(folder.0.join("desktops")),
                 logins: Default::default(),
                 links: Default::default(),
+                links_to_watch: Default::default(),
+                watches: Default::default(),
                 looking: Arc::default(),
                 slowing: Mutex::default(),
                 open: Arc::new(NoOpener),
@@ -756,7 +899,8 @@ mod tests {
         fs::write(desktops.join(format!("{ANA}/info.json")), info.to_string()).unwrap();
         assert!(served.is_running(ANA));
         assert_eq!(served.answers(ROOT, json!({ "asks": "stop", "user": "ana" })).await, json!({ "Stopped": "ana" }));
-        assert!(!served.is_running(ANA) && !waited.is_sent(0).unwrap());
+        assert!(!served.is_running(ANA));
+        is_gone(waited).await;
     }
 
     // What PAM started and was waiting for has the desktop open as its opener does
@@ -771,8 +915,13 @@ mod tests {
         let _ana = served.runs_of(Process::of(opener.id()).unwrap(), ANA, "ana", true);
         assert_eq!(served.answers(ROOT, json!({ "asks": "stop", "user": "ana" })).await, json!({ "Stopped": "ana" }));
         opener.wait().unwrap();
+        is_gone(waited).await;
+    }
+
+    // (one that was killed is there until whoever has the orphans of this machine hears of it)
+    async fn is_gone(process: Process) {
         let since = Instant::now();
-        while waited.is_sent(0).unwrap() {
+        while process.is_sent(0).unwrap() {
             assert!(since.elapsed() < LONG, "it goes on");
             sleep(Duration::from_millis(5)).await;
         }

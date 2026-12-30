@@ -67,6 +67,7 @@ pub fn run<P: Pipe + Send + 'static>(
                         FromDesktop::Connected { desktop, queue, .. } => sound.connected(desktop, queue),
                         FromDesktop::Message { desktop, message } => sound.said(desktop, message, start.elapsed()),
                         FromDesktop::Disconnected { desktop } => sound.disconnected(desktop),
+                        FromDesktop::Shown { .. } => {} // (nobody who watches hears any)
                     },
                     _ = ticks.tick() => sound.tick(start.elapsed()),
                     _ = &mut end => return,

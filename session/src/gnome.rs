@@ -312,8 +312,7 @@ impl Gnome {
     fn draws(&mut self, now: Duration) {
         let Some(picture) = &mut self.picture else { return };
         self.unseen.goes_on(now, picture.pointer_is_hidden());
-        let is_seen = self.page.is_there() && !self.window.unseen(now);
-        if self.pace.may(now, is_seen) && picture.may_draw() {
+        if self.pace.may(now, self.page.draws_every(self.window.unseen(now))) && picture.may_draw() {
             self.pace.drew(now);
         }
         self.tells_who_holds();
@@ -429,6 +428,8 @@ impl Source for Gnome {
             self.sends();
         }
         self.draws(self.page.now());
+        let at = self.pointed.filter(|_| !self.held);
+        self.page.look(Some(&self.window), self.pointer.as_ref().zip(at));
     }
 }
 
@@ -444,8 +445,9 @@ impl Pace {
         Pace { every, next: Duration::ZERO, last: None }
     }
 
-    fn may(&self, now: Duration, is_seen: bool) -> bool {
-        now >= self.next && !self.last.is_some_and(|last| waits(is_seen, now.saturating_sub(last)))
+    // `every`: no more often than this either, for who there is to see it
+    fn may(&self, now: Duration, every: Duration) -> bool {
+        now >= self.next && !self.last.is_some_and(|last| waits(every, now.saturating_sub(last)))
     }
 
     // It did. The next time is counted from when this one could have been, and not from the tick that it had to wait for,
@@ -490,6 +492,7 @@ mod tests {
     use super::written_down::{Said as Asked, WrittenDown, keys_in, typed};
     use super::*;
     use crate::desktop::{DesktopId, FromDesktop, Kind, Opener, Queued, queue};
+    use crate::watch::Wanted;
 
     // What stands for the way to GNOME and for its picture, which has something to draw whenever it may
     #[derive(Default)]
@@ -653,6 +656,36 @@ mod tests {
         // And one that shows no more of them, as those of a tab that is hidden, is as nobody
         desk.draws(1, 8);
         assert!((3..=4).contains(&desk.goes_on(FOUR_SECONDS * 2, FOUR_SECONDS * 3, |_| {})));
+    }
+
+    #[test]
+    fn who_watches_sees_it_draw_as_often_as_they_want_with_the_pointer_of_the_page() {
+        let mut desk = Desk::up(true);
+        let (queue, _queued) = queue();
+        let kind = Kind::Watch(Wanted { bits: 150_000, pictures: 5, width: 640 });
+        desk.hears(FromDesktop::Connected { desktop: 9, queue, kind, opener: Opener::default() });
+        assert_eq!(desk.goes_on(NONE, FOUR_SECONDS, |_| {}), 20);
+
+        // The light of the pixel that the page points at
+        let light = |desk: &mut Desk| {
+            std::thread::sleep(Duration::from_millis(210));
+            desk.gnome.tick();
+            let (size, pixels) = desk.gnome.page.seen().unwrap();
+            assert_eq!(size, SIZE);
+            pixels[(30 * SIZE[0] as usize + 20) * 4]
+        };
+        assert_eq!(light(&mut desk), 7);
+        let shape = PointerShape::Picture { width: 1, height: 1, x: 0, y: 0, pixels: vec![200, 200, 200, 255] };
+        desk.gnome.shows(1, Shows::Pointer(shape));
+        let _page = desk.comes(1);
+        points(&mut desk);
+        assert_eq!(light(&mut desk), 200);
+        desk.says(1, ToCompositor::PointerHeld { window: Some(DESKTOP) });
+        assert_eq!(light(&mut desk), 7);
+        desk.says(1, ToCompositor::PointerHeld { window: None });
+        assert_eq!(light(&mut desk), 200);
+        desk.says(1, ToCompositor::PointerAway);
+        assert_eq!(light(&mut desk), 7);
     }
 
     #[test]

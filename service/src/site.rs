@@ -10,6 +10,7 @@
 //   POST /login            opens the desktop of who it is, and logs them in, whether they are already or not
 //   GET, POST /link/TOKEN  the same, for who has a link: seeing it does not spend it
 //   GET, POST /logout      closes the login and what it has open      to /
+//   /view/TOKEN            a desktop that is only watched, which has nothing to do with a login (site/view.rs)
 //
 // Strangers reach it too, so before a login a request may cost little and is told little. The cookie of a request says
 // whose it is, looked at again each time, and so whose desktop it gets: nothing else in it does. But a browser sends
@@ -17,6 +18,8 @@
 // also have to come from a page of this site.
 // Which desktops the machine has is told to anybody, as it is asked with the login which one they want.
 // When it can't be known whether the desktop of a login still runs, it is as without a login, with 503 where it says 401
+mod view;
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -37,15 +40,16 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{sleep_until, timeout};
 use tower_http::services::ServeDir;
 
-use crate::desktops::Desktops;
+use crate::desktops::{Desktops, Process};
 use crate::files::{download, upload};
-use crate::front::{HTTPS, WAITS, connect, same_site};
+use crate::front::{HTTPS, To, WAITS, connect, same_site};
 use crate::kinds::Kind;
 use crate::listen::{From, Placed, Rarely, Reached};
-use crate::logins::{Ended, Links, Login, Logins, Looking, base64};
+use crate::logins::{Ended, Links, Login, Logins, Looking, User, base64};
 use crate::open::{Answer, Ask, Open, Password, Who};
 use crate::pages::{self, Choice};
 use crate::slowing::Slowing;
+use crate::watch::Watches;
 use crate::{OwnPlaces, lock, log, printable};
 
 pub struct Site {
@@ -53,7 +57,9 @@ pub struct Site {
     pub machine: String, // its name, as people are told it
     pub desktops: Desktops,
     pub logins: Logins,
-    pub links: Links,
+    pub links: Links,          // that log in
+    pub links_to_watch: Links, // and that only let a desktop be watched, whose user is the one it is of
+    pub watches: Arc<Watches>,
     pub looking: Arc<Looking>,
     pub slowing: Mutex<Slowing>,
     pub open: Arc<dyn Open>,
@@ -136,6 +142,7 @@ struct Serving {
     no_place: Mutex<Rarely>, // that there was none is said in the log, now and then
     not_known: Mutex<Rarely>, // and that it is not known if a desktop is open
     used: Mutex<HashMap<String, Used>>, // by the token of the link
+    watching: Mutex<()>, // held as a link to watch is used
     times: Times,
 }
 
@@ -172,6 +179,7 @@ fn routes_taking(site: Arc<Site>, times: Times) -> Router {
         no_place: Mutex::default(),
         not_known: Mutex::default(),
         used: Mutex::default(),
+        watching: Mutex::default(),
         times,
     });
     let viewer = Router::new().fallback_service(files);
@@ -186,6 +194,10 @@ fn routes_taking(site: Arc<Site>, times: Times) -> Router {
         .route("/login", get(async || Redirect::to("/")).post(log_in))
         .route("/link/{token}", get(see_link).post(take_link))
         .route("/logout", get(ask_to_log_out).post(log_out))
+        .route("/view/{token}", get(view::see).post(view::begin))
+        .route("/view/{token}/video", get(view::video))
+        .route("/view/{token}/alive", get(view::alive))
+        .route("/view.js", get(view::script))
         .fallback_service(viewer)
         .layer(DefaultBodyLimit::max(FORM))
         .layer(middleware::from_fn_with_state(serving.clone(), guard))
@@ -249,20 +261,22 @@ impl Serving {
     fn login(&self, headers: &HeaderMap) -> Result<Login, StatusCode> {
         let token = token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
         let login = self.site.logins.whose(token, Instant::now()).ok_or(StatusCode::UNAUTHORIZED)?;
-        match self.site.desktops.opener(login.user.uid) {
-            Ok(Some(opener)) if opener == login.desktop => Ok(login),
-            Ok(_) => {
-                let failed = self.site.desktops.failed(login.user.uid, login.desktop);
-                self.site.logins.desktop_ended(token, if failed { Ended::Badly } else { Ended::Well });
-                Err(StatusCode::UNAUTHORIZED)
-            }
-            // It is not known now, and may be the next time: the page would leave its desktop if it was told the other
-            Err(why) => {
-                let whose = printable(&login.user.name);
-                lock(&self.not_known).say(|| format!("It can't be known if the desktop of {whose} is open: {why}"));
-                Err(StatusCode::SERVICE_UNAVAILABLE)
-            }
+        if self.opener_of(&login.user)? == Some(login.desktop) {
+            return Ok(login);
         }
+        let failed = self.site.desktops.failed(login.user.uid, login.desktop);
+        self.site.logins.desktop_ended(token, if failed { Ended::Badly } else { Ended::Well });
+        Err(StatusCode::UNAUTHORIZED)
+    }
+
+    // The opener of the desktop of that user, if they have one open. If it is not known now, 503, as it may be the next
+    // time: a page would leave its desktop if it was told that there is none
+    fn opener_of(&self, user: &User) -> Result<Option<Process>, StatusCode> {
+        self.site.desktops.opener(user.uid).map_err(|why| {
+            let whose = printable(&user.name);
+            lock(&self.not_known).say(|| format!("It can't be known if the desktop of {whose} is open: {why}"));
+            StatusCode::SERVICE_UNAVAILABLE
+        })
     }
 
     // A place to open the desktop of that name for who asks from there, if there is any
@@ -481,7 +495,7 @@ async fn desktop(
     let Ok(place) = login.open.try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
     let looks = serving.site.looking.comes(login.user.uid, from.address);
     let ended = is_closed(login.closed, (place, looks));
-    connect(&serving.site.desktops.socket(login.user.uid), HTTPS, WAITS, ended, request).await
+    connect(&serving.site.desktops.socket(login.user.uid), HTTPS, WAITS, ended, To::Page, request).await
 }
 
 // The end of what a login has open: it is closed. What it takes for it is kept until then, or until this is dropped
@@ -641,6 +655,8 @@ async fn log_out(State(serving): State<Arc<Serving>>, headers: HeaderMap) -> Red
 
 #[cfg(test)]
 mod tests {
+    mod watching;
+
     use std::collections::VecDeque;
     use std::fs::{self, File};
     use std::net::{Ipv4Addr, SocketAddr};
@@ -836,6 +852,8 @@ mod tests {
                 desktops: Desktops::new(desktops),
                 logins: Logins::default(),
                 links: Links::default(),
+                links_to_watch: Links::default(),
+                watches: Arc::default(),
                 looking: Arc::default(),
                 slowing: Mutex::default(),
                 open: openers.clone(),
@@ -970,8 +988,12 @@ mod tests {
 
         // The WebSocket of the page of who has that cookie, or the status it is refused with
         async fn desktop(&self, cookie: &str) -> Result<WebSocketStream<TcpStream>, u16> {
-            let mut request = format!("ws://{}/desktop?uid=1002&user=luis", self.address).into_client_request().unwrap();
-            for header in format!("{}{cookie}X-User: luis\r\n", self.ours()).lines() {
+            self.opens("/desktop?uid=1002&user=luis", &format!("{}{cookie}X-User: luis\r\n", self.ours())).await
+        }
+
+        async fn opens(&self, path: &str, headers: &str) -> Result<WebSocketStream<TcpStream>, u16> {
+            let mut request = format!("ws://{}{path}", self.address).into_client_request().unwrap();
+            for header in headers.lines() {
                 let Some((name, value)) = header.split_once(": ") else { continue };
                 let name: HeaderName = name.parse().unwrap();
                 request.headers_mut().insert(name, value.parse().unwrap());
@@ -2224,6 +2246,13 @@ mod tests {
             ("GET /upload", &cookie, "", 405, "no-store"),
             ("POST /nothing", &ours, "", 401, "no-store"),
             ("POST /logout", &ours, "", 303, "no-store"),
+            ("GET /view/x", "", "", 410, "no-store"),
+            ("POST /view/x", &ours, "", 410, "no-store"),
+            ("POST /view/x", "", "", 403, "no-store"),
+            ("GET /view/x/video", "", "", 410, "no-store"),
+            ("GET /view/x/alive", "", "", 410, "no-store"),
+            ("GET /view/x/other", "", "", 401, "no-store"),
+            ("GET /view.js", "", "", 200, "no-store"),
         ] {
             let answer = served.asks(what, headers, body).await;
             assert_eq!(answer.status, status, "{what}");

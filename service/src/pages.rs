@@ -1,5 +1,6 @@
-// The pages of the login, the link and the logout. They have no script, and everything that comes from outside (the name
-// that was typed, the one of the machine) is written as text, whatever is in it
+// The pages of the login, the link and the logout, and those of a view of a desktop. They have no script, but for the
+// one that shows it (view.js), and everything that comes from outside (the name that was typed, the one of the machine)
+// is written as text, whatever is in it
 use std::time::Duration;
 
 use crate::kinds::Kind;
@@ -79,6 +80,9 @@ pub const WENT_WRONG: &str = "Something went wrong with your desktop, and it is 
     The machine's log says why (journalctl -t alidesk).";
 pub const BUSY: &str = "Too many people are logging in at once. Try again in a moment.";
 
+// And what is said of a view that can't be given
+pub const NOT_KNOWN: &str = "It can't be known now whether that desktop is open. Try again in a moment.";
+
 pub fn too_many(wait: Duration) -> String {
     let seconds = in_seconds(wait);
     format!("Too many attempts. Try again in {seconds} second{}.", if seconds == 1 { "" } else { "s" })
@@ -91,6 +95,11 @@ pub fn in_seconds(wait: Duration) -> u64 {
 
 pub fn link_not_good(machine: &str) -> String {
     format!("This link is no longer good. Get another one: ssh {machine} alidesk link")
+}
+
+pub fn nothing_to_watch(machine: &str) -> String {
+    let why = "This link is no longer good, or what it showed is over";
+    format!("{why}. Get another one: ssh {machine} alidesk view")
 }
 
 // Which desktop is to be opened: the ones there are to choose from, and the one that is chosen as the page is shown
@@ -133,6 +142,21 @@ pub fn link(user: &str, machine: &str, said: &str, choice: &Choice) -> String {
 
 pub fn logout() -> String {
     fill(include_str!("pages/logout.html"), &[], "")
+}
+
+// What somebody who follows a link to watch the desktop of that user is asked
+pub fn watch(user: &str, machine: &str) -> String {
+    fill(include_str!("pages/watch.html"), &[("user", user), ("machine", machine)], "")
+}
+
+// And what shows it
+pub fn view(user: &str, machine: &str) -> String {
+    fill(include_str!("pages/view.html"), &[("user", user), ("machine", machine)], "")
+}
+
+// Only that, for who can't have what they came for
+pub fn said(said: &str) -> String {
+    fill(include_str!("pages/said.html"), &[("said", said)], "")
 }
 
 // The page with each `{{name}}` in it replaced by what it is here, written as text, but for the look and the choice: those
@@ -189,13 +213,21 @@ mod tests {
         let page = link(typed, "<i>desk</i>", "<i>said</i>", &two(None));
         assert!(page.contains(&format!("<p>Open the desktop of {written} on &lt;i&gt;desk&lt;/i&gt;</p>")), "{page}");
         assert!(page.contains(r#" role="alert">&lt;i&gt;said&lt;/i&gt;</p>"#), "{page}");
+        for page in [watch(typed, typed), view(typed, typed), said(typed)] {
+            assert!(page.contains(written) && !page.contains("<b>ana"), "{page}");
+        }
     }
 
     #[test]
     fn nothing_is_left_to_fill() {
         let two = two(Some(Kind::Xfce));
+        // The one that shows a view has a script, and no other
+        let shows = view("ana", "desk");
+        assert!(!shows.contains("{{") && shows.matches("<script").count() == 1, "{shows}");
+        let of_a_view = [watch("ana", "desk"), said(NOT_KNOWN)];
         let with_one = [login("", "", &ONE), login("ana", REFUSED, &ONE), link("ana", "desk", "", &ONE), logout()];
-        for page in with_one.into_iter().chain([login("ana", REFUSED, &two), link("ana", "desk", "", &two)]) {
+        let with_two = [login("ana", REFUSED, &two), link("ana", "desk", "", &two)];
+        for page in with_one.into_iter().chain(with_two).chain(of_a_view) {
             assert!(!page.contains("{{") && !page.contains("}}"), "{page}");
             assert!(page.starts_with("<!DOCTYPE html>") && page.contains("background: #000;"), "{page}");
             assert!(!page.contains("<script"), "{page}");

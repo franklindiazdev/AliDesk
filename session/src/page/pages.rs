@@ -27,7 +27,7 @@ impl Pages {
                 self.connections.push(Connection { desktop: *desktop, kind: *kind, page: opener.page.clone() });
             }
             FromDesktop::Disconnected { desktop } => self.connections.retain(|connection| connection.desktop != *desktop),
-            FromDesktop::Message { .. } => {}
+            FromDesktop::Message { .. } | FromDesktop::Shown { .. } => {}
         }
         true
     }

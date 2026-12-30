@@ -76,6 +76,9 @@ mod source;
 // What moves in a window, as video
 mod video;
 
+// Who only watches the desktop, from another browser
+mod watch;
+
 // Telling apps which graphics card it is, the old way: some still need it
 mod wl_drm;
 

@@ -64,6 +64,7 @@ pub struct Window {
     no_encoder: bool,                  // there was no encoder for a window of this size, or it failed
     lost: u8,                          // the last pictures the desktop could not decode, in a row
     refused: u8,                       // the last frames with nothing lost it could not show, in a row
+    drawn: u64,                        // how many times what is in it changed
 }
 
 // A frame on its way to the desktop
@@ -94,6 +95,7 @@ impl Window {
             no_encoder: false,
             lost: 0,
             refused: 0,
+            drawn: 0,
         }
     }
 
@@ -114,6 +116,7 @@ impl Window {
         if size != self.size {
             self.size = size;
             self.pixels = vec![0; Rect::whole(size).bytes()];
+            self.drawn += 1;
             self.start_over();
         }
         let row_bytes = rect.width as usize * 4;
@@ -148,14 +151,26 @@ impl Window {
             }
             kept.copy_from_slice(drawn);
         }
+        self.drawn += u64::from(!changed.is_empty());
         self.unsent = self.unsent.union(&changed);
         self.unpictured = self.unpictured.union(&changed);
+    }
+
+    // How many times it has changed: while it is the same, so is all that is in it
+    pub fn drawn(&self) -> u64 {
+        self.drawn
+    }
+
+    // How big it is, and all its pixels as they are kept: red, green, blue and alpha, row by row
+    pub fn contents(&self) -> ([u32; 2], &[u8]) {
+        (self.size, &self.pixels)
     }
 
     // The app took its contents away: there is nothing to show until it draws again
     pub fn clear(&mut self) {
         self.size = [0, 0];
         self.pixels = Vec::new();
+        self.drawn += 1;
         self.flying = None;
         self.start_over();
     }
@@ -378,6 +393,25 @@ mod tests {
         let frame = window.next_frame(START, None).unwrap();
         assert_eq!((frame.size, frame.rect), ([4, 3], rect));
         assert_eq!(frame.pixels().unwrap(), BLUE.repeat(2));
+    }
+
+    // Who watches the desktop goes by this (watch.rs), and not by what its page was sent
+    #[test]
+    fn it_knows_whether_it_is_as_it_was() {
+        let mut window = red_window();
+        let mut changes = |does: &dyn Fn(&mut Window)| {
+            let before = window.drawn();
+            does(&mut window);
+            window.drawn() != before
+        };
+        let whole = Rect::whole([4, 3]);
+        assert!(!changes(&|window| window.draw([4, 3], whole, &shm(12, RED), Bgra, false)));
+        assert!(changes(&|window| window.draw([4, 3], Rect::new(1, 1, 2, 1), &shm(2, BLUE), Bgra, false)));
+        assert!(!changes(&|window| window.forget_desktop()));
+        assert!(!changes(&|window| drop(window.next_frame(START, None))));
+        assert!(changes(&|window| window.draw([3, 4], Rect::whole([3, 4]), &shm(12, RED), Bgra, false)));
+        assert!(changes(&Window::clear));
+        assert_eq!(red_window().contents(), ([4, 3], &RED.repeat(12)[..]));
     }
 
     // A browser draws all of its window again for a stroke in a page, and an X server says it is all of the screen

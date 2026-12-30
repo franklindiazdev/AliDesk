@@ -247,6 +247,31 @@ export function remote_display_lacks_no_more(what) {
     if (notice) notice.hidden = true;
 }
 
+// Others watch the desktop from their browsers, in so many windows, and whoever uses it is to know. The title of the
+// page says it for as long as they do, as nothing is to stay over the desktop, and the notice `watched` of index.html
+// for a moment when there are more. But not each time that one with a bad connection comes again
+const NOTICE_MS = 5000;
+const NOTICES_APART_MS = 60_000;
+const TITLE = "AliDesk";
+let watched = { by: 0, said: -Infinity };
+
+export function remote_display_watched(by) {
+    const more = by > watched.by;
+    watched.by = by;
+    document.title = by ? `(watched) ${TITLE}` : TITLE;
+    const notice = document.getElementById("watched");
+    if (!notice) return;
+    // (what it said of before is no longer so)
+    notice.hidden = true;
+    clearTimeout(watched.goes);
+    if (!more || Date.now() - watched.said < NOTICES_APART_MS) return;
+    watched.said = Date.now();
+    const many = `This desktop is being watched from ${by} windows.`;
+    notice.textContent = by === 1 ? "Somebody is watching this desktop." : many;
+    notice.hidden = false;
+    watched.goes = setTimeout(() => (notice.hidden = true), NOTICE_MS);
+}
+
 // A message for the compositor `number`. They're copied: `bytes` points into WASM memory
 export function remote_display_send(number, bytes) {
     const socket = connections.get(number)?.socket;

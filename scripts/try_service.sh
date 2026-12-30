@@ -78,8 +78,8 @@ fingerprint=$(in_machine boss sudo openssl x509 -in /var/lib/alidesk/certificate
 links=
 if [[ $of_links != "$address" ]]; then
     links="
-The settings that the virtual machine has say ${of_links:-no url}, so that link can't be opened from here as it is: what
-comes before /link/ in it has to be $address. For it to be so by itself, this changes them
+The settings that the virtual machine has say ${of_links:-no url}, so these links can't be opened from here as they are:
+what comes before /link/ or /view/ in them has to be $address. For it to be so by itself, this changes them
   ${for_it}scripts/vm/run.sh boss sudo sed -i -e '1i url = \"$address\"' -e '/^ *url *=/d' /etc/alidesk/config.toml
   ${for_it}scripts/vm/run.sh boss sudo systemctl restart alidesk"
 fi
@@ -105,6 +105,11 @@ What follows is run from $here
 
 With no password, as who has only a key of SSH: this gives a link, which is good once and for one minute
   ${for_it}scripts/vm/run.sh keys alidesk link$links
+
+To see the desktop of ana from another window with no control of it, once she has it open: this gives a link too, with how
+much of the network it may take, to be changed in the address. And who is watching
+  ${for_it}scripts/vm/run.sh ana alidesk view
+  ${for_it}scripts/vm/run.sh ana alidesk viewers
 
 To restart the service with a desktop open. The page asks for the login again, and it is the same desktop
   ${for_it}scripts/vm/run.sh boss sudo systemctl restart alidesk

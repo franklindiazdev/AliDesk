@@ -60,6 +60,33 @@ fn the_desktop_takes_the_size_of_the_page() {
     assert_eq!(viewer.windows, [window], "the desktop is one window");
 }
 
+// As small as they want it, and only while something changes in it
+#[test]
+#[ignore = "needs Xwayland"]
+fn who_watches_sees_the_desktop_and_takes_it_from_nobody() {
+    let session = Session::start(&PLAIN, &STAYS);
+    let mut viewer = session.viewer();
+    let window = viewer.window();
+    assert!(viewer.drawn([1280, 800], LONG));
+    let mut watcher = session.watcher("bitrate=150000&fps=5&width=640");
+    assert_eq!(watcher.begins(), [640, 400]);
+    assert!(viewer.is_watched(1, LONG));
+    viewer.say(ToCompositor::Resize { window, width: 800, height: 600 });
+    assert_eq!(watcher.begins(), [640, 480]);
+    // The page is as it was, and whoever watches still does once it has gone
+    assert!(viewer.drawn([800, 600], LONG) && viewer.closed(Duration::ZERO).is_none());
+    drop(viewer);
+    watcher.pictures(); // those that make it better
+    assert_eq!(watcher.pictures(), 0, "nothing changes");
+
+    XApp::connect(session.display()).draws(Duration::from_secs(2));
+    let pictures = watcher.pictures();
+    // (while it draws, and then 3 seconds of ones that make it better)
+    assert!((15..=30).contains(&pictures), "{pictures} pictures");
+    session.tell_to_end();
+    assert_eq!(watcher.closed(), Some(CLOSED_ENDED));
+}
+
 // XFCE does as it starts: it puts back the size it has just read, and the page may have asked for its own meanwhile
 #[test]
 #[ignore = "needs Xwayland"]
@@ -1222,7 +1249,8 @@ fn the_agent_of_ssh_that_xfce_started_goes_with_it_and_no_other_does() {
         } else {
             session.tell_to_end();
         }
-        assert_eq!(session.ended(LONG), Some(0), "{}", session.log());
+        // (one that crashes as soon as this is one that failed)
+        assert_eq!(session.ended(LONG), Some(i32::from(crashes)), "{}", session.log());
         let (gone, theirs_runs) = (until(Duration::from_secs(2), || !runs(of_xfce)), runs(of_the_terminal));
         [of_xfce, of_the_terminal].into_iter().filter(|agent| runs(*agent)).for_each(|agent| send(libc::SIGKILL, agent));
         assert!(gone && theirs_runs, "{command}, crashes: {crashes}: {gone} {theirs_runs}");

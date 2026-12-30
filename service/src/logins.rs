@@ -212,7 +212,7 @@ fn is_good(since: Instant, now: Instant) -> bool {
 }
 
 // 32 random bytes, as base64url: they go in a cookie and in an address
-fn token() -> String {
+pub(crate) fn token() -> String {
     let mut bytes = [0; 32];
     // (without them there is no token that would be safe to give, so there is none)
     SystemRandom::new().fill(&mut bytes).expect("the system gives no random bytes");

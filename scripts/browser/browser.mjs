@@ -53,6 +53,7 @@ export class Browser {
     tab; // which one is in front
     said = []; // what went wrong, as its console says
     #downloads = []; // the ones it was asked for since it was told where to leave them, as it says of each
+    #came = 0; // how many bytes came by the WebSockets of the page whose are counted, since that was last asked
 
     // The one that listens for this on that port of this machine
     static async at(port) {
@@ -79,6 +80,10 @@ export class Browser {
             const download = this.#downloads.find(({ id }) => id === guid);
             // (how big it is, as it was known when the first of it came: with 0 it was not)
             if (download) Object.assign(download, { size: download.size ?? totalBytes, came: receivedBytes, state });
+        }
+        if (method === "Network.webSocketFrameReceived") {
+            const { opcode, payloadData } = params.response;
+            this.#came += opcode === 2 ? Buffer.byteLength(payloadData, "base64") : payloadData.length;
         }
         if (method === "Runtime.exceptionThrown") this.said.push(params.exceptionDetails.exception?.description);
         if (method === "Runtime.consoleAPICalled" && ["warning", "error"].includes(params.type)) {
@@ -127,11 +132,34 @@ export class Browser {
         await this.goes_to(url);
     }
 
+    // The same in another window, there on the screen and that big, over the one there is. What is asked of the page is
+    // of this one, and what comes by its WebSockets is counted (`came`)
+    async opens_window(url, left, top, width, height) {
+        const { targetId } = await this.#tell("Target.createTarget", { url: "about:blank", newWindow: true });
+        const { windowId } = await this.#tell("Browser.getWindowForTarget", { targetId });
+        await this.#tell("Browser.setWindowBounds", { windowId, bounds: { left, top, width, height } });
+        await this.#attaches(targetId);
+        await this.#tell("Network.enable", {}, this.#page);
+        await this.goes_to(url);
+    }
+
+    // How many bytes came to it since this was last asked
+    came() {
+        const came = this.#came;
+        this.#came = 0;
+        return came;
+    }
+
+    // What is asked of the page is of that tab from now on, which stays where it is, behind another or not
+    async asks(tab) {
+        this.tab = tab;
+        this.#page = (await this.#tell("Target.attachToTarget", { targetId: tab, flatten: true })).sessionId;
+    }
+
     // Goes back to a tab there was
     async shows(tab) {
         await this.#tell("Target.activateTarget", { targetId: tab });
-        this.tab = tab;
-        this.#page = (await this.#tell("Target.attachToTarget", { targetId: tab, flatten: true })).sessionId;
+        await this.asks(tab);
     }
 
     async closes(tab) {

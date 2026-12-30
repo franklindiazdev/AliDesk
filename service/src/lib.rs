@@ -27,6 +27,7 @@ mod pam;
 mod settings;
 pub mod site;
 pub mod slowing;
+pub mod watch;
 
 pub use front::{Front, routes};
 pub use settings::Settings;

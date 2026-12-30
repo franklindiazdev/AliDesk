@@ -429,6 +429,17 @@ impl Compositor {
         self.send_window(index);
     }
 
+    // Who only watches the desktop sees one window: the first that has something in it, which is all of the desktop
+    // when an X server draws it. With the pointer of the page, if it is on it and no app holds it: it is where the app
+    // wants then, and mostly nowhere
+    fn is_watched(&mut self) {
+        let shown = self.views.iter().find(|view| view.popup.is_none() && view.window.has_contents());
+        let window = shown.map(|view| &view.window);
+        let is_on = |on| self.held_for.is_none() && window.is_some_and(|window| window.id == on);
+        let at = self.pointed.filter(|(on, ..)| is_on(*on)).map(|(_, x, y)| (x, y));
+        self.page.look(window, self.pointer_shape.as_ref().zip(at));
+    }
+
     // The app took the contents of its window away: it is closed in the desktop until it draws again
     fn hide(&mut self, index: usize) {
         self.unannounce(index);
@@ -644,6 +655,7 @@ impl Source for Compositor {
     // says when that is, only the clock
     fn tick(&mut self) {
         self.size_again();
+        self.is_watched();
         for index in 0..self.views.len() {
             if self.views[index].window.is_blurred() {
                 self.send_window(index);
@@ -653,10 +665,9 @@ impl Source for Compositor {
             return;
         }
         let (now, elapsed) = (Instant::now(), self.page.now());
-        let connected = self.page.is_there();
         let mut held = Vec::new();
         for View { window, last_callbacks, .. } in &mut self.views {
-            if waits(connected && !window.unseen(elapsed), now.duration_since(*last_callbacks)) {
+            if waits(self.page.draws_every(window.unseen(elapsed)), now.duration_since(*last_callbacks)) {
                 held.push(window.id);
             } else {
                 *last_callbacks = now;
@@ -1062,6 +1073,7 @@ smithay::delegate_output!(Compositor);
 mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     use smithay::reexports::calloop::EventLoop;
     use smithay::reexports::wayland_server::Display;
@@ -1069,6 +1081,7 @@ mod tests {
 
     use super::*;
     use crate::desktop::{FromDesktop, Kind, Opener, queue};
+    use crate::watch::Wanted;
 
     // An app, by what it says: the bytes of Wayland's protocol. It numbers what it asks for
     struct App(UnixStream);
@@ -1187,6 +1200,49 @@ mod tests {
             [ToDesktop::Hello { .. }, ToDesktop::Pointer { .. }, ToDesktop::WindowOpened { .. }, ToDesktop::Frame(_)]
         );
         assert!(as_the_first, "{told:?}");
+    }
+
+    // The desktop is its first window that has something in it, and no popup over one
+    #[test]
+    fn who_watches_sees_the_window_with_the_pointer_of_the_page() {
+        let events: EventLoop<Compositor> = EventLoop::try_new().unwrap();
+        let mut display: Display<Compositor> = Display::new().unwrap();
+        let mut compositor = Compositor::new(&display.handle(), events.handle(), None, None);
+        let _app = App::with_a_window(&mut display, &mut compositor);
+        let wanted = Wanted { bits: 150_000, pictures: 30, width: 640 };
+        let (queue, _queued) = queue();
+        let (kind, opener) = (Kind::Watch(wanted), Opener::default());
+        let watches = FromDesktop::Connected { desktop: 1, queue, kind, opener };
+        assert!(compositor.page.hear(watches).is_none());
+        compositor.tick();
+        assert!(compositor.page.seen().is_none(), "there is nothing in the window");
+
+        // The light of each of its 4 pixels, once it has been looked at again
+        let lights = |compositor: &mut Compositor| {
+            std::thread::sleep(Duration::from_millis(40));
+            compositor.tick();
+            let (size, pixels) = compositor.page.seen().unwrap();
+            assert_eq!(size, [4, 1]);
+            [0, 1, 2, 3].map(|x| pixels[x * 4])
+        };
+        compositor.views[0].window.draw([4, 1], Rect::whole([4, 1]), &[7; 16], ByteOrder::Rgba, true);
+        assert_eq!(lights(&mut compositor), [7; 4]);
+        let window = compositor.views[0].window.id;
+        let shape = PointerShape::Picture { width: 1, height: 1, x: 0, y: 0, pixels: vec![200, 200, 200, 255] };
+        compositor.pointer_at(window, 2, 0);
+        compositor.pointer_shape = Some(shape.clone());
+        assert_eq!(lights(&mut compositor), [7, 7, 200, 7]);
+        // It is not to be seen while an app holds it, nor on something that is not the window, nor when it is on
+        // nothing
+        compositor.held_for = Some(window);
+        assert_eq!(lights(&mut compositor), [7; 4]);
+        compositor.held_for = None;
+        compositor.pointed = Some((window + 1, 2, 0));
+        assert_eq!(lights(&mut compositor), [7; 4]);
+        compositor.pointed = Some((window, 1, 0));
+        assert_eq!(lights(&mut compositor), [7, 200, 7, 7]);
+        compositor.pointed = None;
+        assert_eq!(lights(&mut compositor), [7; 4]);
     }
 
     // The X server has the mouse be the device of its buttons only if it is told how far it moved (pointer.rs)
