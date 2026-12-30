@@ -98,7 +98,7 @@ fn with_link((name, uid): (&str, u32)) -> Order {
 fn order(who: Who) -> Order {
     let asked = Ask { who, desktop: Some(Kind::Xfce), from: [10, 0, 0, 9].into() };
     let [gpu, video] = ["auto", "auto"].map(str::to_owned);
-    Order { asked, group: None, desktops: None, gpu, video, sound: true, camera: true }
+    Order { asked, group: None, desktops: None, gpu, video, sound: true, camera: true, downloads: true, uploads: true }
 }
 
 fn choosing(desktop: Kind, mut order: Order) -> Order {
@@ -959,6 +959,120 @@ fn the_webcam_is_made_and_goes() {
     // With none for anybody there is none, and all the rest
     let ana = Desktop::opens(&Order { camera: false, ..logs_in("ana") }, ANA);
     assert_eq!((ana.info().camera, cameras().len()), (None, 0));
+}
+
+// Whether there is a folder there whose files go to the browser
+fn goes_to_the_browser(folder: &Path) -> bool {
+    let at = format!(" {} ", folder.display());
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    mounts.lines().any(|line| line.contains(&at) && line.contains(" - fuse.alidesk "))
+}
+
+// What is answered to a request to the session of that user, as the service makes them
+fn asked_of(uid: u32, what: &str) -> UnixStream {
+    asked_with(uid, what, "")
+}
+
+// The same, of one with more in its head
+fn asked_with(uid: u32, what: &str, headers: &str) -> UnixStream {
+    let mut stream = UnixStream::connect(Desktops::new(DESKTOPS).socket(uid)).unwrap();
+    stream.set_read_timeout(Some(LONG)).unwrap();
+    stream.write_all(format!("{what} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n").as_bytes()).unwrap();
+    stream
+}
+
+#[test]
+#[ignore = "only in the machine of scripts/check_service.sh"]
+fn the_folder_of_files_comes_and_goes() {
+    start();
+    let folder = Path::new("/home/ana/CLIENT");
+    let ana = Desktop::opens(&logs_in("ana"), ANA);
+    assert!(goes_to_the_browser(folder), "{}", ana.opener.log());
+    assert_eq!(tried_as(ANA.1, || fs::read_dir(folder).map(Iterator::count)).unwrap(), 0);
+    is_denied(tried_as(LUIS.1, || fs::read_dir(folder)));
+    // (nor is it for root, though it may go anywhere)
+    is_denied(fs::read_dir(folder));
+
+    // What is copied there goes to whoever is at the page, and the program ends once they have it
+    let mut page = page_with_a_size(ANA.1);
+    page.get_ref().set_read_timeout(Some(LONG)).unwrap();
+    let sent = fs::read("/etc/passwd").unwrap();
+    let mut copies = as_user(ANA.1, "", "/usr/bin/cp", &["/etc/passwd", folder.to_str().unwrap()]).spawn().unwrap();
+    let id = loop {
+        let Message::Binary(bytes) = page.read().expect("the page is told of no file") else { continue };
+        if let Ok(ToDesktop::File { id }) = ToDesktop::decode(&bytes) {
+            break id;
+        }
+    };
+    let mut answer = BufReader::new(asked_of(ANA.1, &format!("GET /file/{id}")));
+    let head: Vec<String> = answer.by_ref().lines().map(Result::unwrap).take_while(|line| !line.is_empty()).collect();
+    assert_eq!(head[0], "HTTP/1.1 200 OK");
+    assert!(head.contains(&"Content-Disposition: attachment; filename*=UTF-8''passwd".to_owned()), "{head:?}");
+    let mut came = vec![0; sent.len()];
+    answer.read_exact(&mut came).unwrap();
+    assert!(came == sent && copies.try_wait().unwrap().is_none());
+    let mut heard = String::new();
+    asked_of(ANA.1, &format!("POST /file/{id}/taken")).read_to_string(&mut heard).unwrap();
+    assert!(heard.starts_with("HTTP/1.1 204 "), "{heard}");
+    assert!(until(LONG, || copies.try_wait().unwrap().is_some()), "it goes on");
+    assert!(copies.wait().unwrap().success());
+
+    // It goes with its desktop, and is there again with the next, also after one that had no time to take it away
+    ana.opener.ends();
+    assert!(!goes_to_the_browser(folder) && !folder.exists());
+    let ana = Desktop::opens(&logs_in("ana"), ANA);
+    // SAFETY: it only sends a signal
+    unsafe { libc::kill(process(ANA.1, "alidesk-session").unwrap() as i32, libc::SIGKILL) };
+    ana.opener.ended();
+    let ana = Desktop::opens(&logs_in("ana"), ANA);
+    assert_eq!(tried_as(ANA.1, || fs::read_dir(folder).map(Iterator::count)).unwrap(), 0);
+    ana.opener.ends();
+    assert!(!goes_to_the_browser(folder) && !folder.exists());
+
+    // And with none for anybody there is none
+    let ana = Desktop::opens(&Order { downloads: false, ..logs_in("ana") }, ANA);
+    assert!(!goes_to_the_browser(folder) && !folder.exists());
+    drop(ana);
+    nothing_is_left();
+}
+
+// Sends that file to the session of that user, as the service passes on one that is uploaded. What it answers
+fn is_given(uid: u32, name: &str, bytes: &[u8]) -> String {
+    let length = format!("Content-Length: {}\r\n", bytes.len());
+    let mut stream = asked_with(uid, &format!("POST /upload?name={name}"), &length);
+    stream.write_all(bytes).unwrap();
+    let mut heard = String::new();
+    stream.read_to_string(&mut heard).unwrap();
+    heard
+}
+
+#[test]
+#[ignore = "only in the machine of scripts/check_service.sh"]
+fn what_is_uploaded_is_of_its_user() {
+    start();
+    let folder = Path::new("/home/ana/upload");
+    let _ = fs::remove_dir_all(folder);
+    let ana = Desktop::opens(&logs_in("ana"), ANA);
+    let bytes = fs::read("/usr/bin/bash").unwrap();
+    for name in ["año.bin", "año (1).bin"] {
+        let heard = is_given(ANA.1, "a%C3%B1o.bin", &bytes);
+        assert!(heard.starts_with("HTTP/1.1 201 ") && heard.ends_with(name), "{heard}\n{}", ana.opener.log());
+        let file = fs::metadata(folder.join(name)).unwrap();
+        // (hers, not of root. It is not to be run, and others can't write in it: her group, where she is alone, may be let)
+        assert_eq!((file.uid(), file.gid(), file.mode() & 0o113), (ANA.1, ANA.1, 0), "{:o}", file.mode());
+        assert!(fs::read(folder.join(name)).unwrap() == bytes, "it is not the same");
+    }
+    assert_eq!(fs::metadata(folder).unwrap().uid(), ANA.1);
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+    // It stays as the desktop ends, and with uploads off nothing is taken
+    ana.opener.ends();
+    let ana = Desktop::opens(&Order { uploads: false, ..logs_in("ana") }, ANA);
+    let heard = is_given(ANA.1, "a", b"hello");
+    assert!(heard.starts_with("HTTP/1.1 403 "), "{heard}");
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+    ana.opener.ends();
+    fs::remove_dir_all(folder).unwrap();
+    nothing_is_left();
 }
 
 // The apps of GNOME look for no device: they ask the PipeWire of their user, which looks at each one once, as soon as it

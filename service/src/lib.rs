@@ -15,6 +15,7 @@ mod camera;
 pub mod certificate;
 pub mod control;
 pub mod desktops;
+mod files;
 mod front;
 pub mod kinds;
 pub mod listen;

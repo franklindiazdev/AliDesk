@@ -52,6 +52,7 @@ export class Browser {
     #given; // what each page has before anything of its own runs
     tab; // which one is in front
     said = []; // what went wrong, as its console says
+    #downloads = []; // the ones it was asked for since it was told where to leave them, as it says of each
 
     // The one that listens for this on that port of this machine
     static async at(port) {
@@ -69,6 +70,15 @@ export class Browser {
             const { command, done, failed } = this.#asked.get(id);
             this.#asked.delete(id);
             error ? failed(new Error(`${command}: ${error.message}`)) : done(result);
+        }
+        if (method === "Browser.downloadWillBegin") {
+            this.#downloads.push({ id: params.guid, name: params.suggestedFilename, state: "inProgress", came: 0 });
+        }
+        if (method === "Browser.downloadProgress") {
+            const { guid, totalBytes, receivedBytes, state } = params;
+            const download = this.#downloads.find(({ id }) => id === guid);
+            // (how big it is, as it was known when the first of it came: with 0 it was not)
+            if (download) Object.assign(download, { size: download.size ?? totalBytes, came: receivedBytes, state });
         }
         if (method === "Runtime.exceptionThrown") this.said.push(params.exceptionDetails.exception?.description);
         if (method === "Runtime.consoleAPICalled" && ["warning", "error"].includes(params.type)) {
@@ -147,9 +157,43 @@ export class Browser {
         await this.#tell("Browser.setPermission", { origin: this.#site, permission: { name }, setting });
     }
 
+    // What it downloads goes to that folder of this machine from now on, as with the setting of not asking where. After this
+    // it lets any site download as many as it wants, whatever it was told, and there is no way back
+    async downloads_to(downloadPath) {
+        this.#downloads = [];
+        await this.#tell("Browser.setDownloadBehavior", { behavior: "allow", downloadPath, eventsEnabled: true });
+    }
+
+    // The downloads there were since then, with that name if one is said: its `name`, its `size`, how much of it `came`
+    // and its `state`, which is "inProgress", "completed" or "canceled"
+    downloads(name) {
+        return this.#downloads.filter((download) => name === undefined || download.name === name);
+    }
+
+    // As who presses the button of one that cancels it
+    async cancels({ id }) {
+        await this.#tell("Browser.cancelDownload", { guid: id });
+    }
+
     // Its window is that big from now on, as if an edge of it was dragged
     async resizes(width, height) {
         await this.#tell("Browser.setWindowBounds", { windowId: this.#window, bounds: { width, height } });
+    }
+
+    // Who is here drags those files of this machine, by their paths, until they are over that point of the page
+    async drags(files, x, y) {
+        for (const type of ["dragEnter", "dragOver"]) await this.#drag(type, files, x, y);
+    }
+
+    // And drops them there
+    async drops(files, x, y) {
+        await this.drags(files, x, y);
+        await this.#drag("drop", files, x, y);
+    }
+
+    async #drag(type, files, x, y) {
+        const data = { items: [], files, dragOperationsMask: 1 }; // (1: to copy them)
+        await this.#tell("Input.dispatchDragEvent", { type, x, y, data }, this.#page);
     }
 
     // Two fingers on a trackpad, over that point of the page: a turn of the wheel, so many pixels down, that says Ctrl

@@ -10,7 +10,7 @@
 mod session;
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::mem::ManuallyDrop;
@@ -36,6 +36,12 @@ use crate::printable;
 const RULES: &str = "/etc/pam.d/alidesk";
 const SESSION: &str = "/usr/lib/alidesk/alidesk-session";
 const LOGINCTL: &str = "/usr/bin/loginctl";
+
+// The folder of each user, in their home, whose files their browser downloads
+const DOWNLOADS: &str = "CLIENT";
+
+// And the one where what they drop on the page is left
+const UPLOADS: &str = "upload";
 
 // How long logind is waited for, each time that it is asked something
 const LOGIND_WITHIN: Duration = Duration::from_secs(5);
@@ -148,8 +154,8 @@ fn is_over(end: RawFd) {
 // The desktop that is asked for, once it is there, and whose it is. Err, what to answer if there is none: with nothing
 // left of what was tried
 fn opens(order: Order) -> Result<(Opened, Account), Answer> {
-    let Order { asked: Ask { who, desktop, from }, group, desktops, gpu, video, sound, camera } = order;
-    let made = Made { desktop, desktops, gpu, video, sound, camera };
+    let Order { asked: Ask { who, desktop, from }, group, desktops, gpu, video, sound, camera, downloads, uploads } = order;
+    let made = Made { desktop, desktops, gpu, video, sound, camera, downloads, uploads };
     // PAM would go by /etc/pam.d/other, which may well let in who these do not
     if !Path::new(RULES).is_file() {
         return Err(Answer::Failed(format!("{RULES} is not there")));
@@ -234,6 +240,8 @@ struct Made {
     video: String,
     sound: bool,
     camera: bool,
+    downloads: bool,
+    uploads: bool,
 }
 
 // The same, for who has been let in by PAM and has those groups
@@ -241,7 +249,7 @@ fn opens_for(
     account: &Account,
     mut groups: Vec<libc::gid_t>,
     pam: Pam,
-    Made { desktop: chosen, desktops: which, gpu, video, sound, camera }: Made,
+    Made { desktop: chosen, desktops: which, gpu, video, sound, camera, downloads, uploads }: Made,
 ) -> Result<Opened, Answer> {
     let failed = |why: String| Answer::Failed(format!("{}: {why}", account.name));
 
@@ -337,6 +345,8 @@ fn opens_for(
     if gpu != "auto" {
         command.args(["--gpu", &gpu]);
     }
+    command.args(["--downloads", &folder_of_theirs(&account.home, DOWNLOADS, downloads)]);
+    command.args(["--uploads", &folder_of_theirs(&account.home, UPLOADS, uploads)]);
     // (a shell of who logs in is what puts in the menu the programs of snaps and flatpaks)
     let has_bus = environment.contains_key(OsStr::new("DBUS_SESSION_BUS_ADDRESS"));
     let runs = what_runs(starts.road, &starts.command, has_bus).map_err(failed)?;
@@ -365,6 +375,13 @@ fn opens_for(
     }
     desktop.place.is_open().map_err(|error| failed(format!("its place can't be kept: {error}")))?;
     Ok(Opened::Now(desktop, told))
+}
+
+// A folder with that name in that home, as the session is to be told of it, or that there is to be none. (It takes whole
+// paths, and in UTF-8)
+fn folder_of_theirs(home: &CStr, name: &str, wanted: bool) -> String {
+    let home = home.to_str().ok().filter(|home| wanted && home.starts_with('/'));
+    home.map_or_else(|| "none".to_owned(), |home| format!("{}/{name}", home.trim_end_matches('/')))
 }
 
 // What the shell of who logs in is to run for that desktop: on the session bus of its user, or on one of its own where
@@ -810,6 +827,16 @@ mod tests {
             (Err("timed out"), "timed out"),
         ] {
             assert_eq!(comes(Some("c7"), says, Ok(""), true), (Err(why.to_owned()), there.clone()), "{says:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_in_the_home_of_its_user_if_that_can_be_said() {
+        assert_eq!(folder_of_theirs(c"/home/ana", "CLIENT", true), "/home/ana/CLIENT");
+        assert_eq!(folder_of_theirs(c"/home/ana", "CLIENT", false), "none");
+        // The session would not start with these, and a desktop goes without the folder
+        for home in [c"", c"home/ana", c"/home/\xff"] {
+            assert_eq!(folder_of_theirs(home, "CLIENT", true), "none", "{home:?}");
         }
     }
 

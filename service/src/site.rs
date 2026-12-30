@@ -4,6 +4,8 @@
 //   GET /                  the viewer                                 the login page
 //   GET a file             of the viewer                              401
 //   GET /desktop           a WebSocket to the session of its user     401
+//   GET /file/ID           a file that session has for the browser    401
+//   POST /upload           a file of the browser, to that session     401
 //   GET /alive             204                                        401
 //   POST /login            opens the desktop of who it is, and logs them in, whether they are already or not
 //   GET, POST /link/TOKEN  the same, for who has a link: seeing it does not spend it
@@ -21,12 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::extract::{self, DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{AppendHeaders, Html, IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Form, Router};
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
@@ -36,9 +38,10 @@ use tokio::time::{sleep_until, timeout};
 use tower_http::services::ServeDir;
 
 use crate::desktops::Desktops;
+use crate::files::{download, upload};
 use crate::front::{HTTPS, WAITS, connect, same_site};
 use crate::kinds::Kind;
-use crate::listen::{From, Rarely};
+use crate::listen::{From, Placed, Rarely, Reached};
 use crate::logins::{Ended, Links, Login, Logins, Looking, base64};
 use crate::open::{Answer, Ask, Open, Password, Who};
 use crate::pages::{self, Choice};
@@ -175,6 +178,9 @@ fn routes_taking(site: Arc<Site>, times: Times) -> Router {
     let viewer = viewer.layer(middleware::from_fn_with_state(serving.clone(), only_with_a_login));
     Router::new()
         .route("/desktop", get(desktop))
+        // (it is not asked for with a HEAD: the session gives it once)
+        .route("/file/{id}", get(file).head(StatusCode::METHOD_NOT_ALLOWED))
+        .route("/upload", post(takes))
         .route("/alive", get(alive))
         // (who comes by its address, which the browser may remember, is sent where the login is)
         .route("/login", get(async || Redirect::to("/")).post(log_in))
@@ -212,7 +218,8 @@ fn only_asks(request: &Request) -> bool {
 }
 
 // What the pages may do, the ones of the login too: run the files of this site and what is written in the viewer's
-// page, known by its hash, and nothing that anybody managed to write in one
+// page, known by its hash, and nothing that anybody managed to write in one. What they open in a frame is a file of the
+// desktop, that the browser downloads (web/remote_files.js): no page is shown in one
 fn policy(viewer: &Path) -> HeaderValue {
     let page = viewer.join("index.html");
     let page = std::fs::read_to_string(&page).unwrap_or_else(|error| {
@@ -224,7 +231,7 @@ fn policy(viewer: &Path) -> HeaderValue {
     let policy = format!(
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'{hashes}; style-src 'unsafe-inline'; \
          img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; \
-         form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+         frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     );
     HeaderValue::try_from(policy).expect("it is all letters and signs of ASCII")
 }
@@ -473,13 +480,49 @@ async fn desktop(
     };
     let Ok(place) = login.open.try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
     let looks = serving.site.looking.comes(login.user.uid, from.address);
-    let mut closed = login.closed;
-    let ended = async move {
-        let _until_it_ends = (place, looks);
-        // (an error is that the login is not kept any more: then nothing could end this later)
-        let _ = closed.wait_for(|closed| *closed).await;
-    };
+    let ended = is_closed(login.closed, (place, looks));
     connect(&serving.site.desktops.socket(login.user.uid), HTTPS, WAITS, ended, request).await
+}
+
+// The end of what a login has open: it is closed. What it takes for it is kept until then, or until this is dropped
+async fn is_closed<Takes>(mut closed: watch::Receiver<bool>, takes: Takes) {
+    let _until_it_ends = takes;
+    // (an error is that the login is not kept any more: then nothing could end this later)
+    let _ = closed.wait_for(|closed| *closed).await;
+}
+
+// A file that the session of who is logged in has for their browser. It takes a place and ends as a WebSocket does, and as
+// with one of those its connection leaves the one that it had of its address: that is for what is short
+async fn file(
+    State(serving): State<Arc<Serving>>,
+    Extension(placed): Extension<Placed>,
+    reached: Option<Extension<Reached>>,
+    extract::Path(id): extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let login = match serving.login(&headers) {
+        Ok(login) => login,
+        Err(refused) => return refused.into_response(),
+    };
+    let Ok(place) = login.open.try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
+    let reached = reached.map(|Extension(reached)| reached);
+    let session = serving.site.desktops.socket(login.user.uid);
+    download(&session, WAITS, is_closed(login.closed, (place, placed.leaves())), reached, &id).await
+}
+
+// A file of the browser of who is logged in, for their session. The same goes for it
+async fn takes(
+    State(serving): State<Arc<Serving>>,
+    Extension(placed): Extension<Placed>,
+    request: Request,
+) -> Response {
+    let login = match serving.login(request.headers()) {
+        Ok(login) => login,
+        Err(refused) => return refused.into_response(),
+    };
+    let Ok(place) = login.open.try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
+    let session = serving.site.desktops.socket(login.user.uid);
+    upload(&session, HTTPS, WAITS, is_closed(login.closed, (place, placed.leaves())), request).await
 }
 
 async fn alive(State(serving): State<Arc<Serving>>, headers: HeaderMap) -> StatusCode {
@@ -616,8 +659,10 @@ mod tests {
     use super::*;
     use crate::desktops::Process;
     use crate::desktops::tests::run;
+    use crate::files::tests::{self as files, gives, is_asked_nothing_more, is_told, lets_go};
     use crate::front::tests::{Folder, accept};
     use crate::listen::counted_as;
+    use crate::listen::tests::OnlyPlace;
     use crate::logins::User;
     use crate::open::{Answer, Ask, Who};
 
@@ -735,6 +780,7 @@ mod tests {
         address: SocketAddr,
         site: Arc<Site>,
         openers: Arc<Openers>,
+        place: OnlyPlace, // of all its connections
     }
 
     struct Answered {
@@ -803,10 +849,12 @@ mod tests {
                 next.run(request).await
             };
             let router = routes_taking(site.clone(), times).layer(middleware::from_fn(comes));
+            let place = OnlyPlace::new();
+            let router = router.layer(Extension(place.placed()));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             tokio::spawn(async move { axum::serve(listener, router).await });
-            Served { folder, address, site, openers }
+            Served { folder, address, site, openers, place }
         }
 
         async fn soon(of: &str) -> Served {
@@ -2148,7 +2196,7 @@ mod tests {
         let policy = format!(
             "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-{ITS_SCRIPT}'; style-src 'unsafe-inline'; \
              img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; \
-             form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+             frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         );
         let since = format!("{cookie}If-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n");
         let form = format!("user=ana&password={PASSWORD}");
@@ -2172,6 +2220,8 @@ mod tests {
             ("POST /login", &ours, "", 422, "no-store"),
             ("POST /login", "", &form, 403, "no-store"),
             ("POST /alive", &ours, "", 405, "no-store"),
+            ("POST /upload?name=a", &ours, "a", 401, "no-store"),
+            ("GET /upload", &cookie, "", 405, "no-store"),
             ("POST /nothing", &ours, "", 401, "no-store"),
             ("POST /logout", &ours, "", 303, "no-store"),
         ] {
@@ -2193,12 +2243,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_login_opens_16_connections_at_most() {
-        let served = Served::soon("sixteen").await;
+    async fn a_login_opens_24_connections_at_most() {
+        let served = Served::soon("twenty-four").await;
         let _heard = answers_as("ana", served.session("ana"));
         let [cookie, another] = [served.cookie_of("ana").await, served.cookie_of("ana").await];
         let mut open = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..24 {
             let mut socket = served.desktop(&cookie).await.unwrap();
             assert!(next(&mut socket).await.is_some());
             open.push(socket);
@@ -2217,6 +2267,146 @@ mod tests {
             assert_eq!(served.gets("/desktop", &another).await.status, 400);
         }
         assert!(served.desktop(&another).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_file_takes_a_login() {
+        let served = Served::soon("file").await;
+        let [ana, luis] = [served.session("ana"), served.session("luis")];
+        let path = format!("/file/{}", files::ID);
+        assert_eq!(served.gets(&path, "").await.status, 401);
+        // And it is of the desktop of that login
+        let cookie = served.cookie_of("ana").await;
+        let gives = async { is_told(&ana, gives(&ana, "Content-Length: 5\r\n", b"hello").await).await };
+        let (answer, ()) = tokio::join!(served.gets(&path, &cookie), gives);
+        assert_eq!((answer.status, answer.body.as_str()), (200, "hello"));
+        assert_eq!(answer.header("content-disposition"), Some("attachment"));
+        assert_eq!(answer.header("cache-control"), Some("no-store"));
+        assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+        is_asked_nothing_more(&luis).await;
+        served.ends("ana");
+        assert_eq!(served.gets(&path, &cookie).await.status, 401);
+        is_asked_nothing_more(&ana).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_ends_as_its_login_is_closed() {
+        let served = Served::soon("file-ends").await;
+        let session = served.session("ana");
+        let [here, there] = [served.cookie_of("ana").await, served.cookie_of("ana").await];
+        let mut coming = Vec::new();
+        for cookie in [&here, &there] {
+            let mut browser = served.connected().await;
+            let head = format!("GET /file/{} HTTP/1.1\r\nHost: {}\r\n{cookie}\r\n", files::ID, served.address);
+            browser.write_all(head.as_bytes()).await.unwrap();
+            coming.push((browser, gives(&session, "Content-Length: 100\r\n", b"0123456789").await));
+        }
+        served.posts("/logout", &here).await;
+        let (browser, file) = &mut coming[0];
+        lets_go(file).await;
+        let mut came = Vec::new();
+        timeout(LONG, browser.read_to_end(&mut came)).await.expect("it is still open").unwrap();
+        assert!(came.ends_with(b"\r\n\r\n0123456789"), "{:?}", String::from_utf8_lossy(&came));
+        assert!(files::is_open(&mut coming[1].1).await, "one of another login ended");
+    }
+
+    #[tokio::test]
+    async fn a_file_has_a_place_of_its_login_until_it_is_there() {
+        let served = Served::soon("file-place").await;
+        let session = served.session("ana");
+        let cookie = served.cookie_of("ana").await;
+        let path = format!("/file/{}", files::ID);
+        let mut coming = Vec::new();
+        for _ in 0..24 {
+            let mut browser = served.connected().await;
+            let head = format!("GET {path} HTTP/1.1\r\nHost: {}\r\n{cookie}\r\n", served.address);
+            browser.write_all(head.as_bytes()).await.unwrap();
+            coming.push((browser, gives(&session, "Content-Length: 5\r\n", b"hel").await));
+        }
+        assert_eq!(served.gets(&path, &cookie).await.status, 429);
+        let (_browser, mut file) = coming.pop().unwrap();
+        file.write_all(b"lo").await.unwrap();
+        is_told(&session, file).await;
+        let (answer, _file) = tokio::join!(served.gets(&path, &cookie), gives(&session, "Content-Length: 0\r\n", b""));
+        assert_eq!(answer.status, 200);
+    }
+
+    #[tokio::test]
+    async fn what_carries_a_file_takes_no_place_of_its_address() {
+        let served = Served::soon("file-uncounted").await;
+        let session = served.session("ana");
+        let cookie = served.cookie_of("ana").await;
+        let until = async |is_taken: bool| {
+            let known = async {
+                while served.place.is_taken() != is_taken {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(LONG, known).await.unwrap_or_else(|_| panic!("it goes on, and is_taken is {}", !is_taken));
+        };
+        let file = format!("GET /file/{}", files::ID);
+        for (what, length) in [(file.as_str(), 0), ("POST /upload?name=a", 100)] {
+            assert!(served.place.is_taken());
+            let mut browser = served.connected().await;
+            let host = served.address;
+            let ours = served.ours();
+            let head = format!("{what} HTTP/1.1\r\nHost: {host}\r\n{ours}{cookie}Content-Length: {length}\r\n\r\n");
+            browser.write_all(head.as_bytes()).await.unwrap();
+            let (mut stream, _) = files::asked(&session).await;
+            until(false).await;
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            until(true).await;
+        }
+        // Who is not logged in has the one of any other
+        assert_eq!(served.gets(&file[4..], "").await.status, 401);
+        assert!(served.place.is_taken());
+    }
+
+    #[tokio::test]
+    async fn an_upload_takes_a_login() {
+        let served = Served::soon("upload").await;
+        let [ana, luis] = [served.session("ana"), served.session("luis")];
+        let ours = served.ours();
+        let upload = "POST /upload?name=a.txt";
+        assert_eq!(served.asks(upload, &ours, "hello").await.status, 401);
+        let cookie = served.cookie_of("ana").await;
+        assert_eq!(served.asks(upload, &cookie, "hello").await.status, 403, "from no page of this site");
+        let keeps = async {
+            let (mut stream, request) = files::asked(&ana).await;
+            assert!(request.starts_with("POST /upload?name=a.txt HTTP/1.1\r\n"), "{request}");
+            stream.read_exact(&mut [0; 5]).await.unwrap();
+            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 5\r\n\r\na.txt").await.unwrap();
+            stream
+        };
+        let theirs = format!("{ours}{cookie}");
+        let (answer, _stream) = tokio::join!(served.asks(upload, &theirs, "hello"), keeps);
+        assert_eq!((answer.status, answer.body.as_str()), (201, "a.txt"));
+        assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+        is_asked_nothing_more(&luis).await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_ends_as_its_login_is_closed() {
+        let served = Served::soon("upload-ends").await;
+        let session = served.session("ana");
+        let [here, there] = [served.cookie_of("ana").await, served.cookie_of("ana").await];
+        let mut going = Vec::new();
+        for cookie in [&here, &there] {
+            let mut browser = served.connected().await;
+            let head = format!(
+                "POST /upload?name=a HTTP/1.1\r\nHost: {}\r\n{}{cookie}Content-Length: 100\r\n\r\n0123456789",
+                served.address, served.ours()
+            );
+            browser.write_all(head.as_bytes()).await.unwrap();
+            let (mut stream, _) = files::asked(&session).await;
+            stream.read_exact(&mut [0; 10]).await.unwrap();
+            going.push((browser, stream));
+        }
+        served.posts("/logout", &here).await;
+        let (browser, stream) = &mut going[0];
+        lets_go(stream).await;
+        assert_eq!(answered(browser, false).await.status, 401);
+        assert!(files::is_open(&mut going[1].1).await, "one of another login ended");
     }
 
     #[tokio::test]

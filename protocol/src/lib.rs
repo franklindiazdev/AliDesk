@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 // Changes with any change to the messages, or to when each is said
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 17;
 
 // The compositor is never silent for longer than this on the connection of the windows: with nothing else to
 // say it says it is still there (`ToDesktop::StillHere`). A page that hears nothing for much longer has lost
@@ -62,6 +62,12 @@ pub const MAX_CLIPBOARD: usize = 1 << 20;
 // Nor its picture, in bytes of PNG. With the two texts, a clipboard as full as it may be still fits in
 // one frame of the WebSocket (16 MiB): a browser sends each message as one
 pub const MAX_PICTURE: usize = 10 << 20;
+
+// Files go between the machine and the browser too, each in a request of its own by https and not here: what is
+// said here is that there is one (see `ToDesktop::File`). Its id is this many letters, 0 to 9 and a to f
+pub const FILE_ID: usize = 32;
+// And its name is never longer than this, in bytes, which is what a file system takes: more is a broken message
+pub const MAX_FILE_NAME: usize = 255;
 
 // The shape the pointer has over what an app draws (see `ToDesktop::Pointer`). A picture of it is no
 // bigger than this each way, in pixels
@@ -178,6 +184,15 @@ pub enum ToDesktop {
     PointerWanted { window: WindowId, wanted: bool },
     // The compositor had nothing else to say for a while (`STILL_HERE_EVERY`). To the connection of the windows
     StillHere,
+    // Files that are dropped on the page can be uploaded: they are kept on the machine. Said right after `Hello`,
+    // and not at all where they are not taken
+    TakesFiles,
+    // Somebody is copying a file for whoever is at the browser: it is to download it, from `/file/` and this id, which
+    // is good for one request. The copy goes on as the browser takes it
+    File { id: String },
+    // The browser did not take the file with that name, and its copy failed: it never asked for it, or let go of it as it
+    // began to come. Some look first at whether a site may download several files, or ask it, and are told no
+    FileNotTaken { name: String },
 }
 
 // From the desktop to the compositor
@@ -589,6 +604,12 @@ pub fn is_video(message: &[u8]) -> bool {
     message.first() == Some(&4) && message.get(ENCODING).is_some_and(|encoding| matches!(encoding, 2 | 3))
 }
 
+// Is this message, as it arrived, one of the files that go to the browser or come from it (`TakesFiles`, `File`,
+// `FileNotTaken`)? Told without taking it in: the browser is to hear of them at once, while others wait their turn
+pub fn is_of_files(message: &[u8]) -> bool {
+    matches!(message.first(), Some(21..=23))
+}
+
 // Where a frame says how it travels: after its number, its window, its size, its rectangle and its time
 const ENCODING: usize = 1 + 4 * 7 + 8;
 
@@ -639,6 +660,7 @@ pub enum Error {
     Pointer,   // a shape of the pointer with no name or too long a one, or a picture that cannot be
     Camera,    // a picture of the camera with nothing in it, or longer than `MAX_CAMERA`
     Code,      // a key of the keyboard with no name or too long a one, or a character that is none
+    File,      // an id of a file that cannot be one, or a name longer than `MAX_FILE_NAME`
 }
 
 impl std::fmt::Display for Error {
@@ -655,6 +677,7 @@ impl std::fmt::Display for Error {
             Error::Pointer => "a shape of the pointer that cannot be one",
             Error::Camera => "a picture of the camera that is empty or too long",
             Error::Code => "a key with no name, too long a one, or a character that is none",
+            Error::File => "an id of a file that cannot be one, or too long a name of one",
         })
     }
 }
@@ -775,6 +798,16 @@ impl ToDesktop {
                 bytes.push(*wanted as u8);
             }
             ToDesktop::StillHere => bytes.push(18),
+            // (19 and 20 are not messages, but the parts of a long one: `A_PART`, `LAST_PART`)
+            ToDesktop::TakesFiles => bytes.push(21),
+            ToDesktop::File { id } => {
+                bytes.push(22);
+                put_bytes(&mut bytes, id.as_bytes());
+            }
+            ToDesktop::FileNotTaken { name } => {
+                bytes.push(23);
+                put_bytes(&mut bytes, name.as_bytes());
+            }
         }
         bytes
     }
@@ -834,6 +867,9 @@ impl ToDesktop {
             16 => ToDesktop::WindowMinimize { window: reader.u32()? },
             17 => ToDesktop::PointerWanted { window: reader.u32()?, wanted: reader.bool()? },
             18 => ToDesktop::StillHere,
+            21 => ToDesktop::TakesFiles,
+            22 => ToDesktop::File { id: reader.file_id()? },
+            23 => ToDesktop::FileNotTaken { name: reader.file_name()? },
             _ => return Err(Error::Unknown),
         };
         reader.end()?;
@@ -1150,6 +1186,19 @@ impl<'a> Reader<'a> {
         Ok(code)
     }
 
+    // The id of a file
+    fn file_id(&mut self) -> Result<String, Error> {
+        let id = self.text()?;
+        let fits = id.len() == FILE_ID && id.bytes().all(|letter| matches!(letter, b'0'..=b'9' | b'a'..=b'f'));
+        if fits { Ok(id) } else { Err(Error::File) }
+    }
+
+    // The name of one
+    fn file_name(&mut self) -> Result<String, Error> {
+        let name = self.text()?;
+        if name.len() <= MAX_FILE_NAME { Ok(name) } else { Err(Error::File) }
+    }
+
     // The shape of the pointer
     fn pointer(&mut self) -> Result<PointerShape, Error> {
         match self.u8()? {
@@ -1364,6 +1413,9 @@ mod tests {
         let to_desktop = [
             ToDesktop::Hello { version: VERSION },
             ToDesktop::StillHere,
+            ToDesktop::TakesFiles,
+            ToDesktop::File { id: "0123456789abcdef0123456789abcdef".to_owned() },
+            ToDesktop::FileNotTaken { name: "año 😀.pdf".to_owned() },
             ToDesktop::WindowOpened { window: 7, title: "Calculadora — ñ 🧮".to_owned(), title_bar: false },
             ToDesktop::WindowOpened { window: 8, title: String::new(), title_bar: true },
             ToDesktop::WindowTitle { window: 7, title: String::new() },
@@ -1423,6 +1475,19 @@ mod tests {
         for message in held.into_iter().chain([ToCompositor::PointerMoved { x: -1.5, y: 320.25 }]) {
             assert_eq!(ToCompositor::decode(&message.encode()), Ok(message));
         }
+    }
+
+    // It goes in an address of the page, so it is only what an id may be
+    #[test]
+    fn an_id_of_a_file_that_can_not_be_is_refused() {
+        let id = |length: usize| "0123456789abcdef".chars().cycle().take(length).collect::<String>();
+        assert_eq!(id(FILE_ID).len(), 32);
+        for id in [String::new(), id(31), id(33), format!("{:0<32}", "../"), id(32).to_uppercase()] {
+            assert_eq!(ToDesktop::decode(&ToDesktop::File { id: id.clone() }.encode()), Err(Error::File), "{id:?}");
+        }
+        let name = |length: usize| ToDesktop::FileNotTaken { name: "x".repeat(length) };
+        assert_eq!(ToDesktop::decode(&name(MAX_FILE_NAME).encode()), Ok(name(MAX_FILE_NAME)));
+        assert_eq!(ToDesktop::decode(&name(MAX_FILE_NAME + 1).encode()), Err(Error::File));
     }
 
     #[test]
@@ -1682,6 +1747,14 @@ mod tests {
         assert_eq!(ToDesktop::decode(&bytes[..bytes.len() - frame.alpha.len() - 4]), Err(Error::Short));
         let empty = Frame { data: Vec::new(), ..frame };
         assert_eq!(ToDesktop::decode(&ToDesktop::Frame(empty).encode()), Err(Error::Pixels));
+    }
+
+    #[test]
+    fn what_is_said_of_files_is_told_apart_before_it_is_taken_in() {
+        let of_files = [ToDesktop::TakesFiles, ToDesktop::File { id: "0".repeat(FILE_ID) }, ToDesktop::FileNotTaken { name: "a".to_owned() }];
+        assert!(of_files.iter().all(|message| is_of_files(&message.encode())));
+        let others = [ToDesktop::StillHere, ToDesktop::Hello { version: VERSION }, ToDesktop::PointerWanted { window: 21, wanted: true }];
+        assert!(!others.iter().any(|message| is_of_files(&message.encode())) && !is_of_files(&[]));
     }
 
     #[test]

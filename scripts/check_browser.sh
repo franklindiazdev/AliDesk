@@ -2,9 +2,9 @@
 # Tries in a real browser what only a browser can tell: the sound both ways, the wheel with Ctrl held, a Spanish
 # keyboard, the clipboard (text and pictures), the webcam and the sizes of its window, between whoever is at it and the
 # apps of the XFCE that try_xfce.sh runs, or of the desktop that ana has, XFCE or GNOME, logged in to AliDesk as it is
-# once installed, in a virtual machine of scripts/vm. There, also with the Firefox of Ubuntu, which is a snap, which
-# desktop is opened, and what a page does as its login goes, another takes its desktop, the desktop ends or nobody
-# answers. What each check measured is said:
+# once installed, in a virtual machine of scripts/vm. There, also the files that go from one to the other, the Firefox of
+# Ubuntu, which is a snap, which desktop is opened, and what a page does as its login goes, another takes its desktop, the
+# desktop ends or nobody answers. What each check measured is said:
 #
 #   scripts/check_browser.sh [CHECK...]     all of them, or only the ones with that in their names
 #   GPU=1, CAMERA=...                       as in try_xfce.sh
@@ -82,7 +82,8 @@ finish() {
     rm -rf -- "$run"
 }
 # No desktop of ana nor of keys is open there, nor is there anything of a check: not what cuts the connections
-# (`cuts` in browser/check.mjs), nor what GNOME is asked by, nor the layout that ana has in her settings
+# (`cuts` in browser/check.mjs), nor what GNOME is asked by, nor the layout that ana has in her settings, nor that her
+# GNOME takes no extension: it puts that there by itself after some that were ended as they started (check_service.sh)
 viewer=/usr/share/alidesk/viewer
 looks=/usr/share/gnome-shell/extensions/looks@alidesk
 of_looks=/usr/share/glib-2.0/schemas/99_alidesk_check.gschema.override
@@ -95,6 +96,7 @@ leaves_the_machine() {
     scripts/vm/run.sh ana rm -rf alidesk-check .local/share/applications/alidesk-check.desktop \
         .config/xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml
     scripts/vm/run.sh ana gsettings reset org.gnome.desktop.input-sources sources
+    scripts/vm/run.sh ana gsettings reset org.gnome.shell disable-user-extensions
 }
 trap finish EXIT
 trap 'exit 130' INT
@@ -162,6 +164,10 @@ fi
 # browser/browser.mjs: with --use-fake-ui-for-media-stream it would give the microphone and the camera even if told not to
 # Neither it nor what is started after it has the turn at the virtual machine (8, in scripts/turn.sh): if this script is
 # killed they go on, and it could not be run again
+# (No site may download several files with nobody pressing anything: a check looks at what becomes of them. For the rest
+# browser/browser.mjs tells it where they go, and then it is not asked about)
+mkdir -p "$run/profile/Default"
+echo '{"profile":{"default_content_setting_values":{"automatic_downloads":2}}}' >"$run/profile/Default/Preferences"
 its_flags=(
     --user-data-dir="$run/profile" --remote-debugging-port=0 --window-position=0,0 --window-size=1300,900
     --no-first-run --no-default-browser-check --password-store=basic

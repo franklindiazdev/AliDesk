@@ -48,9 +48,15 @@ wayland-scanner = "0.31"
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", features = ["sink"] }
+# What a connection of that socket asks for, when it is not a WebSocket but a file (src/files). It is what the WebSocket
+# reads its own head with
+httparse = "1"
 # The sound: Opus, with libopus, built from its source along with this (it takes cmake and a C compiler;
 # nothing of it is needed where the compositor runs)
 opus = "0.4"
+# The folder of the desktop whose files go to the browser (src/files/folder.rs). It speaks to the kernel itself, with no
+# libfuse, and mounts by the program fusermount3, of the package fuse3, which is needed only where the session runs
+fuser = "0.23"
 # What the pipes of the sound server and its processes need of the system
 libc = "0.2"
 # D-Bus, by which GNOME is told what is done in it. All of it is Rust: no library of the system

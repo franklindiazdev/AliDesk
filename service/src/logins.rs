@@ -23,10 +23,10 @@ pub struct User {
 // How long a login is good for. What it has open by then is not cut: only what it asks for after is refused
 const LOGIN_LASTS: Duration = Duration::from_secs(12 * 60 * 60);
 
-// How many logins one user has at once, and how many WebSockets each of them. A page has three, and one that is loaded
-// again may have six for a moment
+// How many logins one user has at once, and how many WebSockets each of them, and files on their way. A page has three
+// of the first, and one that is loaded again may have six for a moment
 const LOGINS: usize = 8;
-const CONNECTIONS: usize = 16;
+const CONNECTIONS: usize = 24;
 
 // How long a link is good for, and how many one user has at once
 const LINK_LASTS: Duration = Duration::from_secs(60);
@@ -58,7 +58,7 @@ pub struct Login {
     pub user: User,
     pub desktop: Process,              // the opener of the one it was made for, the only one that it is good for
     pub closed: watch::Receiver<bool>, // it turns true as the login is closed, and what it has open has to end
-    pub open: Arc<Semaphore>,          // a permit of it for each WebSocket, for as long as it is open
+    pub open: Arc<Semaphore>,          // a permit of it for each WebSocket or file, for as long as it is open
 }
 
 impl Logins {

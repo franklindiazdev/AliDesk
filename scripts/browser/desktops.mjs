@@ -145,6 +145,11 @@ class Xfce extends OnX {
 
     // What the windows of Drawing say, with that picture
     drawing = (name) => `"${name} ~`;
+
+    // Its files: what shows a folder, what is said of its window (after the folder, "- Thunar" or nothing, as in 22.04), and
+    // what ends all of its windows
+    files = (folder) => [["thunar", folder], `"${folder}`];
+    no_files = ["thunar", "--quit"];
 }
 
 const LAYOUTS = ["org.gnome.desktop.input-sources", "sources"];
@@ -169,6 +174,9 @@ const gnome = (on) => class extends on {
     }
 
     drawing = () => '"Drawing": ("com.github';
+
+    files = (folder) => [["nautilus", "--new-window", folder], `"${folder}": ("org.gnome.Nautilus"`];
+    no_files = ["nautilus", "--quit"];
 };
 const [Gnome, GnomeOnX] = [gnome(OnWayland), gnome(OnX)];
 

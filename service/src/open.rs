@@ -120,6 +120,8 @@ pub struct Order {
     pub video: String,
     pub sound: bool,
     pub camera: bool,
+    pub downloads: bool,
+    pub uploads: bool,
 }
 
 // How long the line with an order may be. The form of the login has 4096 bytes, and one of them may take six in JSON
@@ -206,8 +208,8 @@ impl Openers {
     }
 
     async fn ask(&self, asked: Ask) -> Result<Answer, String> {
-        let Settings { group, desktops, gpu, video, sound, camera, .. } = self.settings.clone();
-        let line = Line::of(&Order { asked, group, desktops, gpu, video, sound, camera })?;
+        let Settings { group, desktops, gpu, video, sound, camera, downloads, uploads, .. } = self.settings.clone();
+        let line = Line::of(&Order { asked, group, desktops, gpu, video, sound, camera, downloads, uploads })?;
         let mut command = Command::new(&self.command[0]);
         command.arg0("alidesk").args(&self.command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut opener = command.spawn().map_err(|error| format!("its opener can't be started: {error}"))?;
@@ -381,7 +383,8 @@ mod tests {
 
     fn order(asked: Ask) -> Order {
         let (group, desktops) = (None, Some(vec![Kind::Xfce]));
-        Order { asked, group, desktops, gpu: "auto".into(), video: "cpu".into(), sound: true, camera: false }
+        let (gpu, video) = ("auto".into(), "cpu".into());
+        Order { asked, group, desktops, gpu, video, sound: true, camera: false, downloads: false, uploads: true }
     }
 
     #[test]
@@ -396,7 +399,7 @@ mod tests {
         assert!(matches!(back.asked.who, Who::Password { user, password: its } if user == "ana" && &*its == password));
         assert_eq!((back.group, back.gpu.as_str(), back.video.as_str()), (None, "auto", "cpu"));
         assert_eq!(back.desktops, Some(vec![Kind::Xfce]));
-        assert!(back.sound && !back.camera);
+        assert!(back.sound && !back.camera && !back.downloads && back.uploads);
         // With something else after the line it is no order
         assert!(Line::read(&mut &more[..]).unwrap().order().is_err());
         // And it may come in parts, and with no end
@@ -470,7 +473,8 @@ mod tests {
         assert!(asked.ends_with(b"\n") && !asked.windows(6).any(|part| part == b"secret"));
         let order = Line::read(&mut &asked[..]).unwrap().order().unwrap();
         assert!(matches!(order.asked.who, Who::Password { password, .. } if &*password == "a secret"));
-        assert_eq!((order.group.as_deref(), order.sound, order.camera), (Some("desktops"), true, true));
+        assert_eq!(order.group.as_deref(), Some("desktops"));
+        assert_eq!((order.sound, order.camera, order.downloads, order.uploads), (true, true, true, true));
         assert_eq!(order.desktops, Some(vec![Kind::Gnome, Kind::Xfce]));
 
         // Nobody ends it after that, and once it has it is gone for good

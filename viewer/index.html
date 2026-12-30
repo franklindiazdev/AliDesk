@@ -14,17 +14,141 @@
     <link data-trunk rel="copy-file" href="web/remote_sound_worklet.js" />
 
     <style>
-        /* The desktop fills the whole page, with no margins or scroll bars */
+        /* The desktop fills the whole page, with no margins or scroll bars, but for the bar of what is being uploaded, which
+           takes its room from it while it is there */
         html, body {
             margin: 0;
             height: 100%;
             overflow: hidden;
             background: #000;
         }
+        body {
+            display: flex;
+            flex-direction: column;
+        }
         canvas {
             display: block;
+            flex: 1;
+            min-height: 0;
             width: 100%;
-            height: 100%;
+        }
+        [hidden] {
+            display: none !important;
+        }
+        /* The files on their way to the desktop (web/remote_files.js). Each has a part of the bar, which fills from its left as
+           it goes (`--share`) */
+        #uploads {
+            display: flex;
+            flex: none;
+            box-sizing: border-box;
+            height: 22px;
+            background: #fff;
+            color: #202124;
+            font: 12px/22px system-ui, sans-serif;
+            white-space: nowrap;
+            user-select: none;
+            cursor: default;
+        }
+        #uploads .parts {
+            display: flex;
+            flex: 1;
+            min-width: 0;
+        }
+        .part {
+            position: relative;
+            display: flex;
+            flex: 1 1 0;
+            box-sizing: border-box;
+            min-width: 0;
+            border-right: 1px solid #bdc1c6;
+        }
+        /* Its name twice, one over the other: dark over the white, and white over the blue, which is only seen as far as it
+           has gone */
+        .part .name, .part::after {
+            overflow: hidden;
+            padding-left: 8px;
+            text-overflow: ellipsis;
+        }
+        .part .name {
+            flex: 1;
+            min-width: 0;
+            margin-right: 24px;
+        }
+        .part::after {
+            content: attr(data-name);
+            position: absolute;
+            inset: 0;
+            padding-right: 24px;
+            background: #4285f4;
+            color: #fff;
+            clip-path: inset(0 calc(100% - var(--share)) 0 0);
+            pointer-events: none;
+        }
+        .part .said {
+            flex: none;
+            max-width: 60%;
+            overflow: hidden;
+            margin-right: 24px;
+            text-overflow: ellipsis;
+        }
+        .part .said:empty {
+            display: none;
+        }
+        .part.done, .part.failed {
+            color: #fff;
+        }
+        .part.done {
+            background: #188038;
+        }
+        .part.failed {
+            background: #c5221f;
+        }
+        .part.done::after, .part.failed::after {
+            display: none;
+        }
+        .part.failed .name {
+            margin-right: 8px;
+        }
+        #uploads button {
+            padding: 0;
+            border: 0;
+            background: none;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+        }
+        .part .x {
+            position: absolute;
+            inset: 0 0 0 auto;
+            z-index: 1;
+            width: 24px;
+            font-size: 16px;
+        }
+        .part .x:hover, #uploads .all:hover {
+            background: rgb(0 0 0 / 15%);
+        }
+        #uploads .more {
+            flex: none;
+            padding: 0 8px;
+        }
+        #uploads .all {
+            flex: none;
+            padding: 0 12px;
+        }
+        /* While files are dragged over the page. It hears nothing: they are dropped on the page */
+        #drop_here {
+            position: fixed;
+            inset: 0;
+            z-index: 8;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-sizing: border-box;
+            border: 3px dashed #4285f4;
+            background: rgb(0 0 0 / 60%);
+            color: #fff;
+            font: 20px/1.5 system-ui, sans-serif;
+            pointer-events: none;
         }
         /* What a notice says */
         .notice {
@@ -84,6 +208,9 @@
             width: max-content;
             max-width: min(560px, 100% - 24px);
         }
+        #uploads:not([hidden]) ~ #devices {
+            top: 34px;
+        }
         .device {
             margin-bottom: 8px;
             padding: 12px 16px;
@@ -95,6 +222,7 @@
         }
         .device p {
             margin: 0 0 8px;
+            overflow-wrap: anywhere;
         }
         .device button {
             padding: 4px 14px;
@@ -108,8 +236,19 @@
     </style>
 </head>
 <body>
+    <!-- What is being uploaded to the desktop, one part for each file, which web/remote_files.js puts in. It is over the
+         canvas, and never on it: the desktop has what is left -->
+    <div id="uploads" hidden>
+        <div class="parts"></div>
+        <span class="more" hidden></span>
+        <button type="button" class="all" hidden>Cancel all</button>
+    </div>
+
     <!-- eframe draws the desktop here -->
     <canvas id="the_canvas_id"></canvas>
+
+    <!-- Files are being dragged over the page, and the desktop takes them (web/remote_files.js) -->
+    <div id="drop_here" hidden>Drop to upload to ~/upload</div>
 
     <!-- An app wants the microphone or the webcam of who is here, and the browser does not give it: why, and what can be
          done, is put in by web/remote_display.js (`remote_display_lacks`) -->
@@ -122,6 +261,12 @@
         <div id="no_webcam" class="device" role="status" hidden>
             <p>A program of the desktop is using the webcam, but it only sees black: <span></span></p>
             <button type="button">Try again</button>
+            <button type="button">Close</button>
+        </div>
+        <!-- A file was copied to ~/CLIENT in the desktop, and the browser did not download it (web/remote_files.js) -->
+        <div id="no_download" class="device" role="status" hidden>
+            <p><span></span> was not downloaded. If the browser asks whether this site can download several files, or says
+                that it did not let it, allow it, and copy the file again.</p>
             <button type="button">Close</button>
         </div>
     </div>

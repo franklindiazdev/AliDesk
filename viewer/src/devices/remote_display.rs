@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use eframe::egui;
-use remote_protocol::{Button, CLOSED_ENDED, CLOSED_FAILED, CLOSED_TAKEN, Clip, Encoding, Frame, Key, MAX_CLIPBOARD, MAX_PICTURE, Makes, PointerShape, Modifiers, Rect, ToCompositor, ToDesktop, VERSION, Whole, WindowId, frame_of, h264_codec, is_video, version_of};
+use remote_protocol::{Button, CLOSED_ENDED, CLOSED_FAILED, CLOSED_TAKEN, Clip, Encoding, Frame, Key, MAX_CLIPBOARD, MAX_PICTURE, Makes, PointerShape, Modifiers, Rect, ToCompositor, ToDesktop, VERSION, Whole, WindowId, frame_of, h264_codec, is_of_files, is_video, version_of};
 
 // A window of a remote app, as the desktop knows it: the compositor it is of (the number this desktop
 // gave it, which no other ever has), and its number there
@@ -1138,6 +1138,8 @@ impl Compositor {
             ToDesktop::Sound { .. } | ToDesktop::MicrophoneWanted { .. } | ToDesktop::CameraWanted { .. } => {}
             // It was heard, which is all it is for: it is not even taken in (`arrives`)
             ToDesktop::StillHere => {}
+            // The browser was told already (`arrives`)
+            ToDesktop::TakesFiles | ToDesktop::File { .. } | ToDesktop::FileNotTaken { .. } => {}
             // A remote app copied: the browser's clipboard takes it, if the browser lets it (it says
             // so with `Said::ClipboardWritten`)
             ToDesktop::Clipboard { clip } => js::remote_display_write_clipboard(self.number as u32, &clip.text, &clip.html, &clip.png),
@@ -1280,14 +1282,26 @@ fn answered(incoming: &Incoming, shown: &Shown, compositor: usize, event: Event)
 }
 
 // What a binary frame of the connection of that compositor brings to be taken in. None: a part of a message of which
-// there is more to come (`whole`), or that the compositor is there, with nothing else to say. One of another version is
-// let go of there and then, with the page hidden too: nothing else it says is to be made anything of, nor is it to be
-// told what this page would tell its own
+// there is more to come (`whole`), or that the compositor is there, with nothing else to say, or something of a file,
+// which the browser is told here (web/remote_files.js). One of another version is let go of there and then, with the page
+// hidden too: nothing else it says is to be made anything of, nor is it to be told what this page would tell its own
 fn arrives(whole: &mut Whole, compositor: usize, bytes: Vec<u8>, pictures: &Cell<u32>) -> Option<Event> {
     let message = whole.with(bytes)?;
     if version_of(&message).is_some_and(|version| version != VERSION) {
         js::remote_display_stop(compositor as u32);
         return Some(Event::OtherVersion);
+    }
+    // Whoever copies a file waits for the browser to ask for it, and a page whose tab is hidden is not drawn
+    if is_of_files(&message)
+        && let Ok(message) = ToDesktop::decode(&message)
+    {
+        match message {
+            ToDesktop::File { id } => js::remote_files_download(&id),
+            ToDesktop::FileNotTaken { name } => js::remote_files_not_taken(&name),
+            ToDesktop::TakesFiles => js::remote_files_takes_uploads(),
+            _ => {}
+        }
+        return None;
     }
     (message != ToDesktop::StillHere.encode()).then(|| arrived(compositor, message, pictures))
 }
@@ -1432,10 +1446,27 @@ impl RemoteWindow {
     }
 }
 
-// Functions from web/remote_display.js
+// Functions from web/remote_display.js and from web/remote_files.js
 #[cfg(target_arch = "wasm32")]
 mod js {
     use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen(module = "/web/remote_files.js")]
+    extern "C" {
+        // Has the browser download the file of the desktop with that id
+        pub fn remote_files_download(id: &str);
+        // The browser did not take the file with that name: its copy failed, and the page says why it may be
+        pub fn remote_files_not_taken(name: &str);
+        // The session takes files: what is dropped on the page from now on goes up to the desktop
+        pub fn remote_files_takes_uploads();
+    }
+
+    // Nothing is asked of it from here: it is of remote_files.js. But only the scripts that are said here are in the page
+    #[wasm_bindgen(module = "/web/remote_uploads.js")]
+    extern "C" {
+        #[allow(dead_code)]
+        type Uploads;
+    }
 
     #[wasm_bindgen(module = "/web/remote_display.js")]
     extern "C" {
@@ -1738,6 +1769,28 @@ mod js {
     pub fn remote_display_forget(_compositor: u32, _window: u32) {
         #[cfg(test)]
         FORGOTTEN.with(|forgotten| forgotten.borrow_mut().push((_compositor, _window)));
+    }
+
+    // In the tests, what the browser would have been told of the files is kept: "download ID", "not asked NAME" and
+    // "takes uploads"
+    #[cfg(test)]
+    thread_local! {
+        pub static FILES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub fn remote_files_download(_id: &str) {
+        #[cfg(test)]
+        FILES.with(|files| files.borrow_mut().push(format!("download {_id}")));
+    }
+
+    pub fn remote_files_not_taken(_name: &str) {
+        #[cfg(test)]
+        FILES.with(|files| files.borrow_mut().push(format!("not asked {_name}")));
+    }
+
+    pub fn remote_files_takes_uploads() {
+        #[cfg(test)]
+        FILES.with(|files| files.borrow_mut().push("takes uploads".to_owned()));
     }
 }
 
@@ -3233,6 +3286,22 @@ mod tests {
         assert_eq!(display.windows().next().unwrap().contents().unwrap().1, [300, 300]);
         // Nothing waits to be taken in for it, nor is the page drawn again
         assert!(arrives(&mut whole, 0, ToDesktop::StillHere.encode(), &pictures).is_none());
+    }
+
+    // Not when the page draws next, which with its tab hidden may be much later: the copy waits for the browser
+    #[test]
+    fn the_browser_is_told_of_a_file_as_it_arrives() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let hears = |message: ToDesktop| arrives(&mut Whole::default(), 0, message.encode(), &Cell::new(0));
+        assert!(hears(ToDesktop::File { id: id.to_owned() }).is_none());
+        assert!(hears(ToDesktop::FileNotTaken { name: "año 😀.pdf".to_owned() }).is_none());
+        assert!(hears(ToDesktop::TakesFiles).is_none());
+        assert_eq!(js::FILES.take(), [&format!("download {id}"), "not asked año 😀.pdf", "takes uploads"]);
+        // One that is not as it should be is nothing to the browser
+        let mut cut = ToDesktop::File { id: id.to_owned() }.encode();
+        cut.pop();
+        arrives(&mut Whole::default(), 0, cut, &Cell::new(0));
+        assert_eq!(js::FILES.take(), Vec::<String>::new());
     }
 
     // A frame of the page at that time, in seconds: whether it says that there is nobody there, and in how long it asks

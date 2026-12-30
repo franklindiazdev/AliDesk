@@ -44,3 +44,9 @@
 
 # Whether the desktops have the webcam of whoever is at the browser. It takes v4l2loopback in this machine
 # camera = true
+
+# Whether what is copied to the folder CLIENT of a desktop is downloaded by the browser. It takes fuse3 in this machine
+# downloads = true
+
+# Whether what is dropped on the page is uploaded, and left in the folder upload of the home of the desktop's user
+# uploads = true

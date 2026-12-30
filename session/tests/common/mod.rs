@@ -303,7 +303,8 @@ impl Session {
         listener
     }
 
-    fn stream(&self) -> UnixStream {
+    // One more connection to its socket, as the service makes them
+    pub fn stream(&self) -> UnixStream {
         let mut stream = None;
         let connected = until(LONG, || {
             stream = UnixStream::connect(self.folder.join(SOCKET)).ok();
@@ -443,6 +444,12 @@ impl Session {
         unsafe { libc::kill(self.program.id() as libc::pid_t, libc::SIGTERM) };
     }
 
+    // It ends there and then, with no time for anything
+    pub fn is_killed(&mut self) {
+        self.program.kill().unwrap();
+        self.program.wait().unwrap();
+    }
+
     // It can't start anything else from now on, neither a thread nor a program, as on a machine that is full. (The
     // limit is not kept to if it runs as root)
     pub fn can_start_nothing_more(&self) {
@@ -506,6 +513,9 @@ pub struct Viewer {
     clips: VecDeque<Clip>,      // what the desktop copied, until it is asked for
     played: Vec<i16>,           // what its apps play, both channels in turn, until it is asked for
     listened_to: bool,          // an app records: its microphone is wanted
+    files: VecDeque<String>,    // the ids of the files there are for it, until it is asked for
+    not_taken: VecDeque<String>, // the names of those it was told that it did not take
+    takes_files: bool,           // it was told that those that are dropped on it are taken
     closed: Option<Option<u16>>, // the connection is, and the code that says why, if there was one
 }
 
@@ -525,7 +535,7 @@ impl Viewer {
         let page = [1280, 800];
         Viewer {
             socket, page, whole: Whole::default(), greeted: false, told_first: Vec::new(), windows, size: None, clips, played,
-            listened_to: false, closed: None,
+            listened_to: false, files: VecDeque::new(), not_taken: VecDeque::new(), takes_files: false, closed: None,
         }
     }
 
@@ -587,6 +597,21 @@ impl Viewer {
     // The next thing the desktop copies, within that time
     pub fn clipboard(&mut self, within: Duration) -> Option<Clip> {
         self.hear(within, |viewer| viewer.clips.pop_front())
+    }
+
+    // The id of the next file there is for its browser to download, within that time
+    pub fn file(&mut self, within: Duration) -> Option<String> {
+        self.hear(within, |viewer| viewer.files.pop_front())
+    }
+
+    // The name of the next one it is told that it did not take, within that time
+    pub fn not_taken(&mut self, within: Duration) -> Option<String> {
+        self.hear(within, |viewer| viewer.not_taken.pop_front())
+    }
+
+    // Whether it is told within that time that files are taken from it
+    pub fn takes_files(&mut self, within: Duration) -> bool {
+        self.hear(within, |viewer| viewer.takes_files.then_some(())).is_some()
     }
 
     // What the apps play in that time, both channels in turn. Nothing arrives while nothing sounds
@@ -654,6 +679,9 @@ impl Viewer {
                 self.played.extend(data.chunks_exact(2).map(|sample| i16::from_le_bytes([sample[0], sample[1]])));
             }
             ToDesktop::MicrophoneWanted { wanted } => self.listened_to = wanted,
+            ToDesktop::File { id } => self.files.push_back(id),
+            ToDesktop::FileNotTaken { name } => self.not_taken.push_back(name),
+            ToDesktop::TakesFiles => self.takes_files = true,
             _ => {}
         }
     }

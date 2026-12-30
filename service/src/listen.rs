@@ -6,8 +6,11 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -19,7 +22,9 @@ use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -30,8 +35,9 @@ use crate::front::one;
 use crate::log;
 
 // How many connections there are at once, and how long each is waited for. One counts from when it is taken until
-// it ends or turns into a WebSocket. Those are not for anybody who comes: whoever answers them says who may have one,
-// and how many. If they counted here, an office behind one address would have places for a few people alone
+// it ends or turns into a WebSocket, but for while a file goes by it (`Placed`). Those are not for anybody who comes:
+// whoever answers them says who may have one, and how many. If they counted here, an office behind one address would have
+// places for a few people alone
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub in_all: usize,
@@ -74,6 +80,14 @@ const TLS: u8 = 0x16;
 
 // How long nothing is taken when nothing can be: with no descriptors left, the same error comes back at once
 const PAUSE: Duration = Duration::from_millis(100);
+
+// How often it is looked at whether the other end has all it was sent: there is nothing that tells
+const LOOKED_AT_EVERY: Duration = Duration::from_millis(20);
+
+// How many bytes the end of a connection takes at most: the alert of TLS that says so (in TLS 1.2, 5 of its head, 8 of its
+// number, 2 of itself and 16 of its seal), and the one that TCP counts it as. Who had all before them may leave without
+// them, and then they are never acknowledged. (With them, what is not there of anything else is more than this)
+const GOODBYE: libc::c_int = 32;
 
 // How often the same thing is said in the log, at most
 const SAID_EVERY: Duration = Duration::from_secs(60);
@@ -173,12 +187,14 @@ pub(crate) async fn wait_out(error: io::Error, said: &mut Rarely) {
 // written there
 async fn attend(
     stream: TcpStream,
-    _place: Place,
+    place: Place,
     from: From,
     tls: TlsAcceptor,
     router: TowerToHyperService<Router>,
     limits: Limits,
 ) {
+    let place = Arc::new(place);
+    let placed = Placed(Arc::downgrade(&place));
     // What passes to and from a session is sent as it comes: no waiting to fill packets
     let _ = stream.set_nodelay(true);
     let _ = give_up_unread(&stream, limits.unread);
@@ -194,8 +210,14 @@ async fn attend(
     http.timer(TokioTimer::new()).header_read_timeout(limits.head).max_buf_size(HEAD);
     match timeout(limits.handshake, greeting).await {
         Ok(Some(Greeted::Secured(stream))) => {
+            // (the other descriptor of the socket is only of who asks, and goes as this turns into a WebSocket)
+            let Ok(socket) = stream.get_ref().0.as_fd().try_clone_to_owned() else { return };
+            let (stream, given) = Watched::new(*stream);
+            let reached = Reached { given, socket: Arc::new(socket) };
             let service = service_fn(move |mut request: hyper::Request<Incoming>| {
                 request.extensions_mut().insert(from);
+                request.extensions_mut().insert(reached.clone());
+                request.extensions_mut().insert(placed.clone());
                 router.call(request)
             });
             let _ = http.serve_connection(TokioIo::new(stream), service).with_upgrades().await;
@@ -212,6 +234,128 @@ async fn attend(
 enum Greeted {
     Secured(Box<TlsStream<TcpStream>>), // (much bigger than the other)
     Plain(TcpStream),
+}
+
+// Whether what is answered on a connection has reached the other end, among the extensions of each request that comes on
+// it. As it is written it is only known that this kernel has it, which keeps up to a few MB of what goes slowly. That it
+// has reached the other end is that the kernel there has all of it, and who asked for it is there to take it
+#[derive(Clone)]
+pub(crate) struct Reached {
+    given: watch::Receiver<Given>,
+    socket: Arc<OwnedFd>,
+}
+
+// What the kernel has been given of a connection
+#[derive(Default)]
+struct Given {
+    flushes: u64,  // how many times it was given all there was
+    is_over: bool, // and told that nothing more comes
+}
+
+impl Reached {
+    // How many times the kernel has been given all that there was to send. What is answered after this is looked at has
+    // been given to it once there are more
+    pub(crate) fn flushes(&self) -> u64 {
+        self.given.borrow().flushes
+    }
+
+    // Returns once the other end has all that was sent as there were more flushes than those. False, if the connection
+    // ended before it did
+    pub(crate) async fn all_since(&self, flushes: u64) -> bool {
+        let mut given = self.given.clone();
+        if given.wait_for(|given| given.flushes > flushes).await.is_err() {
+            return false;
+        }
+        loop {
+            // (in this order: what comes just before it ends is seen the next time)
+            let is_there = self.is_there();
+            let goodbye = if given.borrow().is_over { GOODBYE } else { 0 };
+            match self.unacknowledged() {
+                Ok(left) if left <= goodbye => return true,
+                Ok(_) if is_there => sleep(LOOKED_AT_EVERY).await,
+                _ => return false,
+            }
+        }
+    }
+
+    // How many bytes of what the kernel was given the other end has not said that it has
+    fn unacknowledged(&self) -> io::Result<libc::c_int> {
+        let mut left = 0;
+        // SAFETY: the socket is open for as long as this is, and what it writes is that number
+        match unsafe { libc::ioctl(self.socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut left) } {
+            0 => Ok(left),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    // Whether the connection has not ended, by either end or because the other does not answer
+    fn is_there(&self) -> bool {
+        const CLOSED: u8 = 7; // TCP_CLOSE of linux/tcp_states.h
+        // (of all it says of the connection its state is the first byte, and no more is asked for)
+        let (mut state, mut length) = (CLOSED, 1);
+        let (level, option) = (libc::IPPROTO_TCP, libc::TCP_INFO);
+        // SAFETY: the socket is open for as long as this is, and what it writes is that byte, as it is told its length
+        let got = unsafe {
+            libc::getsockopt(self.socket.as_raw_fd(), level, option, (&raw mut state).cast(), &raw mut length)
+        };
+        got == 0 && state != CLOSED
+    }
+}
+
+// The stream of a connection, that says when all that was written in it was given to the kernel
+struct Watched<S> {
+    stream: S,
+    given: watch::Sender<Given>,
+}
+
+impl<S> Watched<S> {
+    fn new(stream: S) -> (Watched<S>, watch::Receiver<Given>) {
+        let (given, seen) = watch::channel(Given::default());
+        (Watched { stream, given }, seen)
+    }
+
+    // (with nobody to ask any more, as in a WebSocket, there is nobody to tell)
+    fn says(&self, what: impl FnOnce(&mut Given)) {
+        if !self.given.is_closed() {
+            self.given.send_modify(what);
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(mut self: Pin<&mut Self>, context: &mut Context, into: &mut ReadBuf) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(context, into)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(mut self: Pin<&mut Self>, context: &mut Context, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context,
+        bytes: &[io::IoSlice],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(context, bytes)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.stream).poll_flush(context))?;
+        self.says(|given| given.flushes += 1);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.stream).poll_shutdown(context))?;
+        self.says(|given| given.is_over = true);
+        Poll::Ready(Ok(()))
+    }
 }
 
 // Has the kernel end the connection, as an error of whoever writes in it, once the other end takes nothing more of
@@ -255,6 +399,25 @@ struct Taken {
     of_each: HashMap<IpAddr, usize>, // by `counted_as`, and only of who has any
 }
 
+impl Taken {
+    fn one_more(&mut self, whose: IpAddr, is_stranger: bool) {
+        self.in_all += 1;
+        self.by_strangers += usize::from(is_stranger);
+        *self.of_each.entry(whose).or_default() += 1;
+    }
+
+    fn one_less(&mut self, whose: IpAddr, is_stranger: bool) {
+        self.in_all -= 1;
+        self.by_strangers -= usize::from(is_stranger);
+        if let Some(own) = self.of_each.get_mut(&whose) {
+            *own -= 1;
+            if *own == 0 {
+                self.of_each.remove(&whose);
+            }
+        }
+    }
+}
+
 impl Places {
     fn new(limits: Limits) -> Arc<Places> {
         Arc::new(Places { limits, taken: Mutex::default() })
@@ -276,10 +439,8 @@ impl Places {
             let why = "open already from addresses that nobody has logged in from, the most there may be";
             return Err(format!("there are {} {why}", taken.by_strangers));
         }
-        taken.in_all += 1;
-        taken.by_strangers += usize::from(is_stranger);
-        *taken.of_each.entry(whose).or_default() += 1;
-        Ok(Place { places: self.clone(), whose, is_stranger })
+        taken.one_more(whose, is_stranger);
+        Ok(Place { places: self.clone(), whose, is_stranger, left: AtomicUsize::new(0) })
     }
 
     // (it is only held to count: if that ever panicked, what is there still counts)
@@ -299,23 +460,52 @@ pub(crate) fn counted_as(address: IpAddr) -> IpAddr {
     }
 }
 
+// The place of the connection that a request comes by, among its extensions
+#[derive(Clone)]
+pub(crate) struct Placed(Weak<Place>);
+
+impl Placed {
+    // The connection takes none for as long as what this gives is kept. It is for what takes long, once it has a place of
+    // those that whoever is logged in has. What goes on with the connection after that counts again, whether or not
+    // there is a place for it
+    pub(crate) fn leaves(&self) -> Left {
+        if let Some(place) = self.0.upgrade() {
+            let mut taken = place.places.taken();
+            if place.left.fetch_add(1, Ordering::Relaxed) == 0 {
+                taken.one_less(place.whose, place.is_stranger);
+            }
+        }
+        Left(self.0.clone())
+    }
+}
+
+// A connection that takes no place, for as long as this is kept
+pub(crate) struct Left(Weak<Place>);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        // (with the connection ended there is nothing to go back to)
+        if let Some(place) = self.0.upgrade() {
+            let mut taken = place.places.taken();
+            if place.left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                taken.one_more(place.whose, place.is_stranger);
+            }
+        }
+    }
+}
+
 // The place of one connection, left as it is dropped
 struct Place {
     places: Arc<Places>,
     whose: IpAddr,
     is_stranger: bool, // as it was taken: they may have logged in since
+    left: AtomicUsize, // by how many it is left for now (`Placed`): it only changes with `places` held
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut taken = self.places.taken();
-        taken.in_all -= 1;
-        taken.by_strangers -= usize::from(self.is_stranger);
-        if let Some(own) = taken.of_each.get_mut(&self.whose) {
-            *own -= 1;
-            if *own == 0 {
-                taken.of_each.remove(&self.whose);
-            }
+        if *self.left.get_mut() == 0 {
+            self.places.taken().one_less(self.whose, self.is_stranger);
         }
     }
 }
@@ -347,7 +537,7 @@ impl Rarely {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::fd::AsFd;
     use std::sync::LazyLock;
 
@@ -356,6 +546,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::UnixListener;
+    use tokio::sync::mpsc;
     use tokio::time::timeout;
     use tokio_rustls::TlsConnector;
     use tokio_rustls::client::TlsStream;
@@ -424,6 +615,23 @@ mod tests {
             let (stream, address) = self.0.accept().await?;
             let IpAddr::V4(from) = address.ip() else { panic!("{address}") };
             Ok((stream, SocketAddr::from(([10, 0, 0, from.octets()[3]], address.port()))))
+        }
+    }
+
+    // The only place there is, of a connection that is not there: for who tries what its requests do with it
+    pub(crate) struct OnlyPlace(Arc<Place>);
+
+    impl OnlyPlace {
+        pub(crate) fn new() -> OnlyPlace {
+            OnlyPlace(Arc::new(Places::new(Limits::default()).take([10, 0, 0, 1].into(), |_| true).unwrap()))
+        }
+
+        pub(crate) fn placed(&self) -> Placed {
+            Placed(Arc::downgrade(&self.0))
+        }
+
+        pub(crate) fn is_taken(&self) -> bool {
+            self.0.places.taken().in_all == 1
         }
     }
 
@@ -694,6 +902,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_that_leaves_its_place_has_it_again_after() {
+        let limits = Limits { of_each: 2, in_all: 3, kept: 0, ..Limits::default() };
+        let (end, ends) = watch::channel(false);
+        // Something that takes as long as it is told to
+        let long = async move |Extension(placed): Extension<Placed>| {
+            let _left = placed.leaves();
+            let _ = ends.clone().wait_for(|end| *end).await;
+            "done"
+        };
+        let served = serve_here(page().route("/long", get(long)), limits).await;
+        let mut going = Vec::new();
+        for _ in 0..5 {
+            let mut stream = served.once_let_in("127.0.0.1").await;
+            stream.write_all(b"GET /long HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            going.push(stream);
+        }
+        let page = asked(&mut served.once_let_in("127.0.0.1").await, GET).await;
+        assert!(page.starts_with("HTTP/1.1 200 "), "{page}");
+        // The ones that end like that leave nothing twice, and the ones that go on count again: a browser keeps them for more
+        going.truncate(2);
+        sleep(Duration::from_millis(100)).await;
+        end.send(true).unwrap();
+        for stream in &mut going {
+            let mut answer = Vec::new();
+            while !answer.ends_with(b"\r\n\r\ndone") {
+                answer.push(timeout(LONG, stream.read_u8()).await.unwrap().unwrap());
+            }
+        }
+        assert!(is_closed(served.plain().await).await, "a third got in");
+        drop(going);
+        let _held = [served.once_let_in("127.0.0.1").await, served.once_let_in("127.0.0.1").await];
+        assert!(is_closed(served.plain().await).await, "a third got in after them");
+    }
+
+    #[tokio::test]
     async fn one_that_does_not_read_is_let_go() {
         const ASKS: &[u8] = b"GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let unread = Duration::from_millis(1500);
@@ -721,6 +964,98 @@ mod tests {
         let held = started.elapsed();
         assert!(held > unread / 2 && held < LONG / 2, "let go after {held:?}");
         drop(deaf);
+    }
+
+    // A page that says of what it gives when who asked for it has it all
+    fn says_when_all_is_there(bytes: usize) -> (Router, mpsc::UnboundedReceiver<bool>) {
+        let (says, said) = mpsc::unbounded_channel();
+        let big = async move |Extension(reached): Extension<Reached>| {
+            let before = reached.flushes();
+            tokio::spawn(async move { says.send(reached.all_since(before).await) });
+            vec![7u8; bytes]
+        };
+        (Router::new().route("/", get(big)), said)
+    }
+
+    #[tokio::test]
+    async fn it_is_known_when_the_other_end_has_it_all() {
+        const ALL: usize = 8_000_000;
+        let (router, mut said) = says_when_all_is_there(ALL);
+        let served = serve_here(router, Limits::default()).await;
+        // One that goes on with the same connection, as a browser does, and one that has it closed, as a proxy may
+        for request in [GET.replace("close", "keep-alive"), GET.to_owned()] {
+            let mut stream = served.over_tls().await;
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream.read_exact(&mut [0; 1000]).await.unwrap();
+            assert!(timeout(Duration::from_millis(500), said.recv()).await.is_err(), "it has not read it");
+            let mut rest = vec![0; ALL - 1000];
+            timeout(LONG, stream.read_exact(&mut rest)).await.unwrap().unwrap();
+            let _more = stream.read(&mut rest).await;
+            assert_eq!(timeout(LONG, said.recv()).await.expect("it was not known"), Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn one_that_leaves_as_it_has_it_all_is_said_to() {
+        // Without waiting for the goodbye of TLS, which finds nobody there, as a proxy or curl may
+        const ALL: usize = 100_000;
+        let folder = Folder::new("leaves");
+        let certificate = certificate::load(&Settings::default(), &folder.0, &["localhost".to_owned()]).unwrap();
+        let mut trusted = RootCertStore::empty();
+        trusted.add(CertificateDer::from_pem_file(folder.0.join("certificate.pem")).unwrap()).unwrap();
+        let listener = here().await;
+        let served = Served { address: listener.local_addr().unwrap(), trusted };
+        // (and with one byte more to come as it leaves, it has not all of it)
+        for (version, one_more) in [(&TLS12, false), (&TLS13, false), (&TLS12, true), (&TLS13, true)] {
+            let accepts = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                TlsAcceptor::from(certificate.tls.clone()).accept(stream).await.unwrap()
+            };
+            let secures = async { served.secured(served.plain().await, version).await };
+            let (stream, mut client) = tokio::join!(accepts, secures);
+            let socket = Arc::new(stream.get_ref().0.as_fd().try_clone_to_owned().unwrap());
+            let (mut stream, given) = Watched::new(stream);
+            let reached = Reached { given, socket };
+            let mut before = reached.flushes();
+            let sends = async {
+                stream.write_all(&[7; ALL]).await.unwrap();
+                stream.flush().await.unwrap();
+            };
+            let leaves = async {
+                client.read_exact(&mut vec![0; ALL]).await.unwrap();
+                drop(client);
+            };
+            tokio::join!(sends, leaves);
+            if one_more {
+                before = reached.flushes();
+                stream.write_all(&[7]).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+            let _ = stream.shutdown().await;
+            sleep(Duration::from_millis(50)).await;
+            assert!(!reached.is_there());
+            assert_eq!(reached.all_since(before).await, !one_more, "{version:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_that_leaves_is_not_said_to_have_it() {
+        let (router, mut said) = says_when_all_is_there(8_000_000);
+        let served = serve_here(router, Limits::default()).await;
+        let mut stream = served.over_tls().await;
+        stream.write_all(GET.as_bytes()).await.unwrap();
+        stream.read_exact(&mut [0; 1000]).await.unwrap();
+        drop(stream);
+        assert_eq!(timeout(LONG, said.recv()).await.expect("nothing was said of it"), Some(false));
+        // With all of it given to the kernel, and the other end gone before it had it: it is so small that it fits
+        let (router, mut said) = says_when_all_is_there(300_000);
+        let served = serve_here(router, Limits::default()).await;
+        let mut stream = served.over_tls().await;
+        stream.write_all(GET.as_bytes()).await.unwrap();
+        stream.read_exact(&mut [0; 1000]).await.unwrap();
+        assert!(timeout(Duration::from_millis(300), said.recv()).await.is_err(), "it has not read it");
+        drop(stream);
+        assert_eq!(timeout(LONG, said.recv()).await.expect("nothing was said of it"), Some(false));
     }
 
     #[tokio::test]

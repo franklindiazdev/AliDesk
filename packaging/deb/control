@@ -18,10 +18,11 @@ Depends: libc6 (>= 2.34), libstdc++6, libpam0g, libxkbcommon0, libgbm1, libegl1,
  pulseaudio-utils,
 # The webcams
  udev, kmod
+# (fuse3 is what the folder whose files go to the browser takes)
 # (The module of the webcams is never to be asked for without a version: the kernels of 22.04 and 24.04 say that they
 # provide it, with none, and theirs is too old. alidesk-v4l2loopback-dkms provides it for them)
 Recommends: v4l2loopback-dkms (>= 0.13), va-driver-all, pipewire-alsa, gnome-keyring, libpam-gnome-keyring,
- xdg-desktop-portal, xdg-desktop-portal-gtk
+ xdg-desktop-portal, xdg-desktop-portal-gtk, fuse3
 Suggests: xfce4, xubuntu-wallpapers
 Description: desktops of this machine, used from a browser
  AliDesk gives each user of this machine their whole desktop in a browser, with

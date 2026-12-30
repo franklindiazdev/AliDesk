@@ -34,7 +34,8 @@ done
 glibc=2.34
 
 # What is not tried in any of them, and what is not in one, by how the names of the tests are
-left_out=(--skip an_nvidia_card --skip an_intel_or_amd_card --skip an_app_sees_on_the_device)
+# (nothing is mounted in a container)
+left_out=(--skip an_nvidia_card --skip an_intel_or_amd_card --skip an_app_sees_on_the_device --skip in_the_folder_)
 # The sound of Ubuntu 22.04 is PulseAudio's, and these take PipeWire's. The others have none of PulseAudio's
 with_pipewire=(
     a_recording_is_known_to_end_while_another_app_plays

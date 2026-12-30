@@ -2,8 +2,8 @@
 # Checks all that can be checked without a desktop (the one with XFCE is check_xfce.sh): that this folder stands by
 # itself, with the page and its JavaScript (check_alone.sh), and every test. Some of them start what the session uses,
 # with settings of their own: Xwayland, PipeWire and its pw-cat, WirePlumber, aplay and arecord (packages xwayland
-# pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils). Those of a graphics card, or of a camera, are left out
-# where there is none:
+# pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils), and fusermount3 (fuse3). Those of a graphics card, or of
+# a camera, are left out where there is none:
 #
 #   scripts/check.sh
 #
@@ -29,6 +29,8 @@ drivers=$(readlink /sys/class/drm/renderD*/device/driver || true)
     without an_intel_or_amd_card "an Intel or AMD graphics card, as there is none here"
 command -v pulseaudio >/dev/null ||
     without sound::pulse:: "the sound through PulseAudio, as there is none here: scripts/check_systems.sh tries it"
+[[ -w /dev/fuse ]] && command -v fusermount3 >/dev/null ||
+    without in_the_folder_ "the folder whose files go to the browser, as there is no fuse3 here"
 mapfile -t loopback < <(loopback_devices)
 camera=${CAMERA:-${loopback[0]:-}}
 [[ $camera == none ]] || camera=${REMOTE_CAMERA_DEVICE:-$camera}

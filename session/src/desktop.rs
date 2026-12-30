@@ -11,7 +11,8 @@
 // camera (`CAMERA_PROTOCOL`, src/camera.rs). It says there too which page it is of, and whether it had one
 // before (`Opener`): what comes of that is not for here to say (page/pages.rs). Who may open them
 // is told by what the kernel says of who is at the other end of the socket: one that may not is dropped
-// before anything is read from it. Each is kept from going silent, with a ping every `PING_EVERY`; and as a browser
+// before anything is read from it. What connects may ask for something of a file instead, by a head that is no WebSocket's
+// (src/files.rs). Each WebSocket is kept from going silent, with a ping every `PING_EVERY`; and as a browser
 // says nothing to its page of those, the one of the windows says something every `STILL_HERE_EVERY` too, for the page
 // to know when it has lost it. And when it is this end that closes one, the code of the close says why
 // (`CLOSED_TAKEN`, `CLOSED_ENDED`, `CLOSED_FAILED`), for the page to know whether to connect again.
@@ -47,6 +48,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+use crate::files::request::{self, Asked};
+use crate::files::{ASKED_WITHIN, Files};
 
 // Each connection of a desktop has its number: what arrives late from one that is gone is told apart
 pub type DesktopId = u64;
@@ -300,8 +304,13 @@ fn which_file(path: &Path) -> Option<[u64; 2]> {
 }
 
 // Starts listening for desktops on a socket already made (`bind`, `inherited`)
-pub fn listen(listener: UnixListener, events: Sender<FromDesktop>, to_sound: ToSound) -> std::io::Result<Listening> {
-    listen_timed(listener, events, to_sound, TIMES)
+pub fn listen(
+    listener: UnixListener,
+    events: Sender<FromDesktop>,
+    to_sound: ToSound,
+    files: Files,
+) -> std::io::Result<Listening> {
+    listen_timed(listener, events, to_sound, files, TIMES)
 }
 
 // (the tests wait for less)
@@ -309,6 +318,7 @@ fn listen_timed(
     listener: UnixListener,
     events: Sender<FromDesktop>,
     to_sound: ToSound,
+    files: Files,
     times: Times,
 ) -> std::io::Result<Listening> {
     listener.set_nonblocking(true)?;
@@ -324,6 +334,7 @@ fn listen_timed(
                 Ok(listener) => listener,
                 Err(error) => return eprintln!("Can't listen for the desktop: {error}"),
             };
+            tokio::spawn(files.clone().tend(ASKED_WITHIN));
             let mut last: DesktopId = 0;
             let mut connections = JoinSet::new();
             let unsaid = Arc::new(Semaphore::new(WAITING_TO_SAY));
@@ -339,9 +350,9 @@ fn listen_timed(
                         // With too many yet to say who they are, one more is closed there and then
                         let Ok(unsaid) = unsaid.clone().try_acquire_owned() else { continue };
                         last += 1;
-                        let (events, to_sound) = (events.clone(), to_sound.clone());
+                        let (events, to_sound, files) = (events.clone(), to_sound.clone(), files.clone());
                         let end = for_connections.clone();
-                        connections.spawn(serve(stream, last, events, to_sound, unsaid, times, end));
+                        connections.spawn(serve(stream, last, events, to_sound, files, unsaid, times, end));
                     }
                     // Those that are over are not kept
                     Some(_) = connections.join_next() => {}
@@ -383,12 +394,19 @@ fn asked_for(protocols: &[&str]) -> (Kind, Option<&'static str>, Opener) {
 // nothing: the kernel keeps some for one that reads none of it
 struct Watched {
     stream: tokio::net::UnixStream,
+    before: Vec<u8>, // what was read of it already, to be given again to whoever reads it now
     full: bool, // the last write found no room
     took: Arc<AtomicBool>,
 }
 
 impl AsyncRead for Watched {
     fn poll_read(mut self: Pin<&mut Self>, context: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if !self.before.is_empty() {
+            let count = self.before.len().min(into.remaining());
+            into.put_slice(&self.before[..count]);
+            self.before.drain(..count);
+            return Poll::Ready(Ok(()));
+        }
         Pin::new(&mut self.stream).poll_read(context, into)
     }
 }
@@ -456,12 +474,14 @@ async fn next_part(parts: &mut Parts, queued: &mut Queued) -> Option<Vec<u8>> {
     parts.next()
 }
 
-// A connection, from its WebSocket handshake until either end closes it
+// A connection, from its WebSocket handshake until either end closes it. Or what it asks for of a file
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     stream: tokio::net::UnixStream,
     desktop: DesktopId,
     events: Sender<FromDesktop>,
     to_sound: ToSound,
+    files: Files,
     unsaid: OwnedSemaphorePermit,
     times: Times,
     mut end: watch::Receiver<Option<u16>>,
@@ -474,12 +494,12 @@ async fn serve(
         Err(error) => return eprintln!("A connection was refused: who makes it can't be told ({error})"),
     }
     let took = Arc::new(AtomicBool::new(false));
-    let stream = Watched { stream, full: false, took: took.clone() };
+    let mut stream = Watched { stream, before: Vec::new(), full: false, took: took.clone() };
     // What it is for is asked when it is opened. A browser wants to hear back one of the protocols it asked for
     let (mut kind, mut opener) = (Kind::Windows, Opener::default());
     // (what it gives back is the library's to say, big as its error is)
     #[allow(clippy::result_large_err)]
-    let asked = |request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+    let hears = |request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
         // (they may come in one line or in several)
         let lines = request.headers().get_all("Sec-WebSocket-Protocol").iter().filter_map(|line| line.to_str().ok());
         let protocols: Vec<&str> = lines.flat_map(|line| line.split(',')).map(str::trim).collect();
@@ -490,17 +510,30 @@ async fn serve(
         }
         Ok(response)
     };
+    let accepts = async {
+        let (asked, before) = request::head(&mut stream).await.ok()?;
+        stream.before = before;
+        if asked != Asked::WebSocket {
+            return Some(Either::Right((asked, stream)));
+        }
+        tokio_tungstenite::accept_hdr_async(stream, hears).await.ok().map(Either::Left)
+    };
     let accepted = tokio::select! {
-        accepted = tokio::time::timeout(
-            times.handshake_within,
-            tokio_tungstenite::accept_hdr_async(stream, asked),
-        ) => accepted,
+        accepted = tokio::time::timeout(times.handshake_within, accepts) => accepted,
         // One that has not said who it is has nothing to be told
         _ = ended(&mut end) => return,
     };
     drop(unsaid);
-    let Ok(Ok(socket)) = accepted else {
-        return; // not a WebSocket, or it took too long to be one
+    let socket = match accepted {
+        Ok(Some(Either::Left(socket))) => socket,
+        // Of a file. That the desktop ends cuts it
+        Ok(Some(Either::Right((asked, stream)))) => {
+            return tokio::select! {
+                _ = files.attend(asked, stream) => {}
+                _ = ended(&mut end) => {}
+            };
+        }
+        Ok(None) | Err(_) => return, // it asks for nothing there is, or it took too long to say what
     };
     let (mut sink, mut source) = socket.split();
     let (queue, mut queued) = queue();
@@ -632,6 +665,7 @@ mod tests {
         listening: Listening,
         heard: EventLoop<'static, Vec<FromDesktop>>,
         socket: PathBuf,
+        files: Files,
         _folder: Folder,
     }
 
@@ -651,8 +685,9 @@ mod tests {
         inserted.unwrap();
         let socket = folder.socket();
         let (to_sound, _) = unbounded_channel();
-        let listening = listen_timed(bind(&socket).unwrap(), sender, to_sound, times).unwrap();
-        Session { listening, heard, socket, _folder: folder }
+        let files = Files::new();
+        let listening = listen_timed(bind(&socket).unwrap(), sender, to_sound, files.clone(), times).unwrap();
+        Session { listening, heard, socket, files, _folder: folder }
     }
 
     // (as it does: it neither pings nor says it is there within what a test lasts)
@@ -741,6 +776,56 @@ mod tests {
         assert_eq!(asked_for(&["windows", "page."]).2, Opener::default());
         assert_eq!(asked_for(&["windows", "page.again.page.~!"]).2, of("again.page.~!", false));
         assert_eq!(asked_for(&["windows", &format!("page.{}", "x".repeat(5000))]).2, of(&"x".repeat(MAX_PAGE), false));
+    }
+
+    // The service asks for one by a connection of its own, with a head that is no WebSocket's
+    #[test]
+    fn a_file_is_asked_for_on_the_same_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut session = listening("file");
+        let browser = client();
+        let (mut windows, mut asked) = browser.block_on(async {
+            let (windows, _) = connect(&session.socket, None).await;
+            (windows, tokio::net::UnixStream::connect(&session.socket).await.unwrap())
+        });
+        let heard = hear(&mut session.heard, 1);
+        let [FromDesktop::Connected { queue, .. }] = &heard[..] else { panic!("no connection") };
+        session.files.page_is(Some(queue.clone()));
+        session.files.offer("empty".as_ref(), Some(0)).ok().unwrap().finish();
+        browser.block_on(async {
+            let Some(Ok(Message::Binary(said))) = windows.next().await else { panic!("the page was told nothing") };
+            let Ok(ToDesktop::File { id }) = ToDesktop::decode(&said) else { panic!("the page was told of no file") };
+            asked.write_all(format!("GET /file/{id} HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            asked.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            windows.send(Message::Binary(ToCompositor::ShowsVideo.encode().into())).await.unwrap();
+        });
+        // Nothing of it is heard as if a page had come, and the one that is there goes on
+        let heard = hear(&mut session.heard, 1);
+        assert!(matches!(heard[..], [FromDesktop::Message { message: ToCompositor::ShowsVideo, .. }]));
+    }
+
+    // Whoever asks for one, or gives it, does not hold back the end of the desktop
+    #[test]
+    fn a_file_that_is_on_its_way_ends_with_the_desktop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let session = listening("file-end");
+        let (queue, mut queued) = queue();
+        session.files.page_is(Some(queue));
+        let _sending = session.files.offer("a".as_ref(), Some(10)).ok().unwrap();
+        let Ok(ToDesktop::File { id }) = ToDesktop::decode(&queued.try_recv().unwrap()) else { panic!("no file") };
+        client().block_on(async {
+            let mut asked = tokio::net::UnixStream::connect(&session.socket).await.unwrap();
+            asked.write_all(format!("GET /file/{id} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+            asked.read_u8().await.unwrap();
+            let began = Instant::now();
+            session.listening.end(CLOSED_ENDED, Duration::from_secs(5));
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+            let mut rest = String::new();
+            asked.read_to_string(&mut rest).await.unwrap();
+            assert!(rest.ends_with("\r\n\r\n"), "{rest}");
+        });
     }
 
     // A browser gives up on a connection that asked for protocols and is answered none of them

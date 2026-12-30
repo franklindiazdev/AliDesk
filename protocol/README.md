@@ -53,6 +53,7 @@ messages:
 | The mouse and the keyboard | `Pointer`: the shape it has over the apps | `PointerAt`, `PointerAway`, `PointerButton`, `Scroll`, `Modifiers`, `KeyDown` and `KeyUp` (a key held, and what it makes), `Key` and `Text` (one struck) |
 | The pointer held for an app | `PointerWanted`: the app of a window wants it, or no longer | `PointerHeld` (the window it is held for, or none), `PointerMoved` (how far the mouse moved meanwhile) |
 | The clipboard | `Clipboard`: what an app copied | `Clipboard`: what the browser has |
+| The files | `File`: there is one for the browser to download, and its id; `FileNotTaken`: it did not; `TakesFiles`: those dropped on the page can be uploaded | |
 | The sound, on its connection | `Sound`: a piece of what the apps play; `MicrophoneWanted` | `PlaysSound`, the first message (whether it decodes Opus); `Microphone` |
 | The camera, on its connection | `CameraWanted` | `Camera`: a picture of what it sees |
 
@@ -85,6 +86,13 @@ window, and the app is told it has the pointer; from then on `PointerMoved` says
 moved, and where the pointer is (`PointerAt`) no longer changes. `PointerHeld` with no window ends it:
 the user took the pointer back (Esc, in a browser), or the window is no longer in front. An app that
 stops wanting it says `PointerWanted` again, and the desktop lets go.
+
+The bytes of a file are in no message: they would hold up the picture, and a browser downloads by itself only what
+it asks for by https. `File` says that somebody is copying one for whoever is at the browser, with an id made at random
+that is good for one request, and the page asks for `/file/` and that id. The session answers that request on the same
+socket as the WebSockets, passed on by the service. If nobody asks for it in a minute, or who does lets go of it as it
+begins, the copy fails and `FileNotTaken` says its name. The other way the page is the one that starts, with a request of its own, and only needs
+to know that files are taken there: `TakesFiles`, right after `Hello`.
 
 Who is at the desktop is not said in a message. The browser never reaches the compositor itself: the
 compositor listens on a Unix socket, and lets in only the user it runs as and root, whose service

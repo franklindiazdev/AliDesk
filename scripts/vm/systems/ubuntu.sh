@@ -3,11 +3,11 @@
 # for is told in ../machine.sh
 
 # What cloud-init installs, with all that it recommends, as whoever installs it by hand has it. The first line is XFCE
-# (its background is in xubuntu-wallpapers: without it, it is black), the second what the session has its X server from
-# and what draws, the third the kernel, with what a module is built for it with (the one of the image may be older than
-# the headers there are by now), and the fourth what is used to look at all that
+# (its background is in xubuntu-wallpapers: without it, it is black), the second what the session has its X server from,
+# what draws and what the folder of files takes, the third the kernel, with what a module is built for it with (the one of
+# the image may be older than the headers there are by now), and the fourth what is used to look at all that
 installed="xfce4 xubuntu-wallpapers xfce4-terminal gnome-keyring libpam-gnome-keyring dbus-user-session
-    xwayland libva2 libgbm1 libegl1 libgles2 libgl1-mesa-dri
+    xwayland libva2 libgbm1 libegl1 libgles2 libgl1-mesa-dri fuse3
     linux-image-virtual linux-headers-generic
     ffmpeg x11-utils drawing $looks $more"
 config="package_update: true

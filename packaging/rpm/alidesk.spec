@@ -27,6 +27,8 @@ Requires: systemd-udev
 Requires(post): policycoreutils
 Requires(postun): policycoreutils
 %{?systemd_requires}
+# The folder whose files go to the browser
+Recommends: fuse3
 Recommends: gnome-keyring-pam
 Recommends: pipewire-alsa
 

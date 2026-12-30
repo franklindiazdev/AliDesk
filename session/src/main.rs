@@ -8,14 +8,16 @@
 //
 //   alidesk-session (--socket PATH | --socket-fd N [--opener PID]) [--desktop x11|gnome|gnome-x11] [--size WxH]
 //                   [--gpu DEVICE|none] [--video WHO] [--sound auto|user|none]
-//                   [--camera auto|none|DEVICE | --camera-fd N] [-- COMMAND [ARGUMENTS...]]
+//                   [--camera auto|none|DEVICE | --camera-fd N] [--downloads FOLDER|none]
+//                   [--uploads FOLDER|none] [-- COMMAND [ARGUMENTS...]]
 //
 // The viewer connects through a Unix socket: one made here (`--socket`), in a folder nobody else can enter, or
 // one that who starts this made and listens on already (`--socket-fd`), which may be in a folder this can't
 // enter. Who may connect is who runs this and root (src/desktop.rs): nothing of this listens on the network.
 // It prints the socket for the viewer, the graphics card the desktop is drawn with, who makes the video that
-// what moves in it is sent as, whether the session has sound, and through whose sound server, and where the apps see
-// the viewer's camera.
+// what moves in it is sent as, whether the session has sound, and through whose sound server, where the apps see
+// the viewer's camera, which folder is the one whose files go to the browser, and in which are left those that
+// come from it.
 // And, once the X server is up, its display (their DISPLAY), as it starts the desktop in it: the COMMAND,
 // or XFCE's, or the older GNOME's. With no X server it starts the COMMAND, or GNOME's, at once.
 // It goes on with nobody looking, and ends when the desktop does (its user logged out), when it is told to
@@ -55,6 +57,9 @@ mod desktop_session;
 
 // The GNOME that is not in an X server of the session, as what has the picture, and how it is started
 mod gnome;
+
+// The files that go from the desktop to whoever is at the browser
+mod files;
 
 // The graphics card of the node, for the apps to draw with
 mod gpu;
@@ -106,7 +111,8 @@ const USAGE: &str = "\
 Usage: alidesk-session (--socket PATH | --socket-fd N [--opener PID])
                        [--desktop x11|gnome|gnome-x11] [--size WxH] [--gpu DEVICE|none]
                        [--video auto|always|nvenc|vaapi|cpu|none] [--sound auto|user|none]
-                       [--camera auto|none|DEVICE | --camera-fd N] [-- COMMAND [ARGUMENTS...]]
+                       [--camera auto|none|DEVICE | --camera-fd N] [--downloads FOLDER|none]
+                       [--uploads FOLDER|none] [-- COMMAND [ARGUMENTS...]]
 
 A desktop without a screen, in an X server of its own (it takes xwayland installed): it is sent to the
 AliDesk viewer, which shows it. It ends when the desktop does.
@@ -162,6 +168,13 @@ AliDesk viewer, which shows it. It ends when the desktop does.
   --camera-fd N          instead of --camera: the descriptor N is a device of v4l2loopback that is open, and
                          what a picture of 1280x720, as YUYV, was written in it with. If it can't be used
                          there is no camera, and the rest goes on
+  --downloads FOLDER|none
+                         the folder, by its whole path, whose files go to the browser: it downloads what is
+                         copied there, of which nothing is kept here. It is made for as long as the desktop
+                         lasts, if nobody has one with something in it, and takes fusermount3 (package fuse3).
+                         Without it there is no such folder, and the rest goes on (default: none)
+  --uploads FOLDER|none  the folder, by its whole path, where the files that are dropped on the page are left,
+                         made if there is none (default: none, and they are not taken)
   COMMAND                what starts the desktop (default: dbus-run-session -- startxfce4, and with
                          gnome and gnome-x11, gnome-session)";
 
@@ -200,6 +213,8 @@ struct Options {
     video: video::Choice,
     sound: sound::Choice,
     camera: camera::Choice,
+    downloads: Option<PathBuf>, // the folder whose files go to the browser. None: there is none
+    uploads: Option<PathBuf>,   // the one for those that come from it. None: they are not taken
     command: Vec<String>, // what starts the desktop, and its arguments
 }
 
@@ -209,7 +224,7 @@ fn options(arguments: impl IntoIterator<Item = String>) -> Result<Options, Strin
     let mut options = Options {
         socket: Socket::At(PathBuf::new()), opener: None, desktop: Kind::X11, size: [1280, 800],
         gpu: gpu::Choice::First, video: video::Choice::Auto, sound: sound::Choice::Auto, camera: camera::Choice::Auto,
-        command: Vec::new(),
+        downloads: None, uploads: None, command: Vec::new(),
     };
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -247,6 +262,8 @@ fn options(arguments: impl IntoIterator<Item = String>) -> Result<Options, Strin
             }
             "--camera" => options.camera = camera::Choice::from_option(&value("--camera")?),
             "--camera-fd" => options.camera = camera::Choice::Handed(descriptor(&value("--camera-fd")?)?),
+            "--downloads" => options.downloads = folder(value("--downloads")?)?,
+            "--uploads" => options.uploads = folder(value("--uploads")?)?,
             // What follows is the command and its arguments, whatever they look like
             "--" => {
                 options.command = arguments.collect();
@@ -280,6 +297,15 @@ fn options(arguments: impl IntoIterator<Item = String>) -> Result<Options, Strin
 fn descriptor(fd: &str) -> Result<RawFd, String> {
     let number = fd.parse().ok().filter(|number: &RawFd| *number >= 0);
     number.ok_or(format!("\"{fd}\" is not a descriptor"))
+}
+
+// A folder, or `none`
+fn folder(said: String) -> Result<Option<PathBuf>, String> {
+    match said.as_str() {
+        "none" => Ok(None),
+        path if path.starts_with('/') => Ok(Some(path.into())),
+        other => Err(format!("\"{other}\" is not where a folder is: a whole path, or none")),
+    }
 }
 
 // A size as it is written, 1280x800, if it is one a desktop can have
@@ -403,12 +429,17 @@ fn run<P: Programs>(options: Options) -> Result<(), Box<dyn Error>> {
         }
         (None, Socket::Handed(_)) => unreachable!("taken above"),
     };
-    let mut listening = desktop::listen(viewer, sender, to_sound.clone())
+    let files = files::Files::new();
+    if let Some(folder) = &options.uploads {
+        files.keeps_uploads_in(folder.clone());
+    }
+    let mut listening = desktop::listen(viewer, sender, to_sound.clone(), files.clone())
         .map_err(|error| format!("can't listen for the desktop at {socket}: {error}"))?;
     if handed {
         listening.leave_the_file();
     }
     let mut viewers = Viewers { listening: Some(listening), ended: CLOSED_FAILED };
+    source.page().set_files(files.clone(), options.uploads.is_some());
     let receive = handle.insert_source(from_desktop, |event, _, source| {
         if let channel::Event::Msg(event) = event
             && let Some(said) = source.page().hear(event)
@@ -457,11 +488,23 @@ fn run<P: Programs>(options: Options) -> Result<(), Box<dyn Error>> {
         source.page().set_camera(camera);
     }
 
+    // The folder whose files go to the browser. It goes once the programs of the desktop have, and before the viewers are
+    // told that it ended. Without it, the rest goes on
+    let (_folder, downloads) = match &options.downloads {
+        None => (None, "no folder for them".to_owned()),
+        Some(at) => match files::folder::mount(at, files) {
+            Ok(mounted) => (Some(mounted), at.display().to_string()),
+            Err(why) => (None, format!("no folder for them: {why}")),
+        },
+    };
+
     eprintln!("Socket:  {socket}");
     eprintln!("GPU:     {gpu_in_use}");
     eprintln!("Video:   {video_made_by}");
     eprintln!("Sound:   {sound_through}");
     eprintln!("Camera:  {camera_seen}");
+    eprintln!("Downloads: {downloads}");
+    eprintln!("Uploads: {}", options.uploads.as_ref().map_or("not taken".to_owned(), |folder| folder.display().to_string()));
 
     // The last to start and the first to go
     let started = P::start(&options, told_of_sound, &for_programs, &mut source, &handle)?;
@@ -543,6 +586,11 @@ mod tests {
 
     fn parse(line: &str) -> Result<Options, String> {
         options(line.split_whitespace().map(str::to_owned))
+    }
+
+    // The same, with one that is empty
+    fn parse_all(arguments: &[&str]) -> Result<Options, String> {
+        options(arguments.iter().map(|&argument| argument.to_owned()))
     }
 
     // What those arguments say, after the socket there always has to be
@@ -706,6 +754,27 @@ mod tests {
         assert_eq!(with_socket("--camera-fd 5 app").camera, camera::Choice::Handed(5));
         assert!(parse("--camera-fd /dev/video4").unwrap_err().starts_with("\"/dev/video4\" is not a descriptor"));
         assert!(parse("--camera-fd").unwrap_err().starts_with("--camera-fd needs a value"));
+    }
+
+    // Not even in the home of who runs this
+    #[test]
+    fn files_are_neither_given_nor_taken_unless_told() {
+        let folders = |line| {
+            let options = with_socket(line);
+            [options.downloads, options.uploads].map(|folder| folder.map(|folder| folder.display().to_string()))
+        };
+        let [client, upload] = ["/home/ana/CLIENT", "/home/ana/upload"].map(|folder| Some(folder.to_owned()));
+        assert_eq!(folders(""), [None, None]);
+        assert_eq!(folders("--downloads none --uploads none app"), [None, None]);
+        assert_eq!(folders("--downloads /home/ana/CLIENT app"), [client, None]);
+        assert_eq!(folders("--uploads /home/ana/upload app"), [None, upload]);
+        for option in ["--downloads", "--uploads"] {
+            assert!(parse(option).unwrap_err().starts_with(&format!("{option} needs a value")));
+            for wrong in ["CLIENT", "./CLIENT", ""] {
+                let why = parse_all(&[option, wrong]).unwrap_err();
+                assert_eq!(why, format!("\"{wrong}\" is not where a folder is: a whole path, or none"));
+            }
+        }
     }
 
     #[test]

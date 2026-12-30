@@ -1,8 +1,8 @@
 # AliDesk
 
 The whole desktop of a Linux machine, used from a browser with nothing to install in it: its picture, at the
-size of the tab, the mouse and the keyboard, the sound and the microphone, one clipboard (text and pictures) and
-the webcam.
+size of the tab, the mouse and the keyboard, the sound and the microphone, one clipboard (text and pictures), the
+webcam, and files: the ones dropped on the page go up to it, and the ones copied to a folder of it are downloaded.
 
 A service of the machine, at one https address, asks for the Linux user and the password, opens the desktop of that
 user, and passes to the browser what is seen and heard in it. The desktop goes on when the browser is closed, and is
@@ -145,6 +145,35 @@ then, and a capital as Ñ arrives as ñ.
 **Ctrl+W, Ctrl+T and Ctrl+N are the browser's**, and never get to the desktop: Ctrl+W in a terminal there closes the
 tab. The desktop goes on, with all that was open in it, and opening the address again brings it back.
 
+**A file that is copied to the folder `CLIENT`, in the home of the desktop, is downloaded by the browser.** It is an
+ordinary download, with its progress, of any size, and nothing of it is kept on the machine: the folder is empty again
+once the browser has the file. `cp` and `mv` do as well as the file manager. The copy ends when the browser has it all;
+if the download fails, or is cancelled, the copy fails, and a file that was cut stays where it was. What to know of it:
+
+- What is known is that the browser received the file, not that it saved it. If it asks something first, as where to save
+  it, and the answer is to cancel, a small file that was cut may be lost: what matters is better copied than cut.
+- The first time that several files are copied with nothing pressed on the page in between, Chrome asks whether this site
+  can download multiple files. With "Allow" it has them all, and does not ask again. If it is set not to let any site do
+  it, or once the answer was "Block", the copy fails, the files stay where they were, and the page says so.
+- Only files: a folder is refused, and so is any file while no browser is connected.
+- A program can't save straight in it, as many write a file with another name first, or go back over what they wrote:
+  save it elsewhere, and copy it.
+- A download that is paused for more than a minute is cut, and so is its copy.
+- If the desktop's home has something of that name already, and it is not an empty folder, it is left alone: there is no
+  such folder then, and the log says why.
+
+**Files that are dropped on the page are uploaded to the folder `upload`, in the home of the desktop**, of any size.
+While they go there is a narrow bar at the top of the page, with a part for each file: its name, how much of it has gone,
+and an X that cancels that one. With two or more, "Cancel all" is at the right end. The bar is not over the desktop, which
+is that much less high meanwhile. What to know of it:
+
+- Three go at once, and the others wait for their turn.
+- One is only in the folder once all of it has arrived. One that is cancelled, or cut, leaves nothing there.
+- Nothing is replaced: if there is a `report.pdf` already, the new one is `report (1).pdf`.
+- Only files: a folder is refused.
+- An upload is of its page: to close it or to load it again cancels them, and the browser asks first. One that was cut
+  does not go on from where it was: it has to be dropped again.
+
 To leave there are two ways. Logging out in the desktop ends it, with all that is open in it. `/logout`, after the
 address of AliDesk, ends the login of this browser alone, in all its windows: the desktop goes on, and is there at the
 next login. A login lasts 12 hours, and ends with its desktop. A page that is open by then goes on, but what it loses
@@ -171,6 +200,8 @@ at least, with systemd, and these packages of Ubuntu 26.04. Some come with other
 - `libegl1` to draw with a graphics card, and `va-driver-all` for one of Intel or AMD to make the video;
 - `gnome-keyring` and `libpam-gnome-keyring`, for the login to open the keyring, where the apps keep passwords;
 - `pipewire`, `wireplumber` and `pipewire-pulse` for the sound, with `pipewire-alsa` for the apps that use ALSA;
+- `fuse3` for [the folder `CLIENT`](#in-the-browser), whose files the browser downloads. Without it there is no such
+  folder, and the log says so;
 - `v4l2loopback-dkms` for [the webcam](#the-webcam), and the headers of the kernel, for which it is built.
 
 ### The webcam
@@ -266,6 +297,8 @@ They are in `/etc/alidesk/config.toml`. Without that file, or without one of the
 | `video` | `"auto"` | what makes the H.264 that what moves is sent as: `"nvenc"`, `"vaapi"`, `"cpu"`, or `"none"`: then all of the picture is sent with nothing lost, which takes more of the network |
 | `sound` | `true` | |
 | `camera` | `true` | |
+| `downloads` | `true` | whether each desktop has the folder `CLIENT`, by which its files can be taken out of the machine |
+| `uploads` | `true` | whether what is dropped on the page is uploaded to the folder `upload` of the desktop's home |
 
 They are read as the service starts: `sudo systemctl restart alidesk`. **A mistake in them stops the service**, and so
 does a file that others than root can write: it does not go on with the usual value, which could let in who is not to
@@ -301,7 +334,7 @@ AliDesk goes by the address each connection comes from, and does not read `X-For
 everybody comes from the proxy's, and counts as one:
 
 - they share the 64 connections that one address may have for loading the page and for what is short. (The ones of a
-  desktop that is open are not of those);
+  desktop that is open are not of those, nor is one while a file goes by it);
 - they share the wait after failed logins, but for a name that has logged in from there since the service started;
 - `alidesk list` and the log say the proxy's address for all of them;
 - once anybody has logged in through the proxy, every stranger who comes by it counts as known: nothing is kept back
@@ -416,7 +449,13 @@ there is ended. Then there is also:
 - a connection that dies with nobody told, as when the computer changes network, and nobody that answers for a while:
   the virtual machine drops or refuses what comes for AliDesk meanwhile (with `nft`);
 - the desktop that is chosen at the login, the last one if nothing is, and the one that is open already;
-- a desktop opened with the link of `alidesk link`.
+- a desktop opened with the link of `alidesk link`;
+- files copied to `~/CLIENT`, by a command and pasted and cut in the file manager, which the browser downloads, a
+  folder, which is refused, and several that are moved with a browser that lets no site download more than one: none of
+  them is lost;
+- files dropped on the page: that they arrive the same, the X of one and "Cancel all", a folder, no room on the disk, and
+  that the bar takes its room from the desktop and hides nothing of it. (They are dropped by what drives the browser: the
+  hand that drags them there from another window was not tried.)
 
 With `KIND=gnome` the desktop that is chosen there is GNOME, and all of that is seen in it: on Wayland in 26.04, and on
 X in 24.04. Then there is also its menu, opened with the key of the logo, with a search that has accents in it, and the

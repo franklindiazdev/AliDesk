@@ -1,6 +1,6 @@
 // What goes through the browser itself, between whoever is at it and the apps of a real desktop, XFCE or GNOME: the sound
-// both ways, the wheel with Ctrl held, a Spanish keyboard, the clipboard (text and pictures), the webcam and the sizes of
-// its window. And which desktop it opens, and what the page does as it loses it. Run by scripts/check_browser.sh, which
+// both ways, the wheel with Ctrl held, a Spanish keyboard, the clipboard (text and pictures), files, the webcam and the
+// sizes of its window. And which desktop it opens, and what the page does as it loses it. Run by scripts/check_browser.sh, which
 // starts all of it:
 //
 //   node check.mjs DESKTOP SCREEN DEVTOOLS IN_DESKTOP MICROPHONE STRIKES KIND [CHECK...]
@@ -13,7 +13,9 @@
 // It ends with 0 if all is well, 1 if something is not, and 2 if something could not be checked
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 
 import { Browser } from "./browser.mjs";
 import { desktop_of } from "./desktops.mjs";
@@ -93,6 +95,7 @@ const ends_the_apps = async () => {
     await app(["pkill", "-x", APPS]).catch(() => {}); // (if there are any)
     // (what is of GNOME itself runs by the same program as the ones that are only of the checks)
     await app(["pkill", "-f", "^gjs -c // An app of GNOME, of GTK 4"]).catch(() => {});
+    if (installed) await app(desk.no_files).catch(() => {});
 };
 
 async function middle(line) {
@@ -394,6 +397,311 @@ async function clipboard_picture() {
     assert.equal(person.pastes(), undefined, "what was pasted in the app came back");
     return "out, 320x240, and in, 200x150: not a pixel is another";
 }
+
+// Where the browser leaves what it downloads, which is of this run alone
+const downloads = `${dirname(microphone)}/downloads`;
+const in_client = async () => `${await app(["sh", "-c", "ls -A ~/CLIENT"])}`.trim();
+const sum_of = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+// A file in the folder "files" of the desktop, which has no other then, with that many bytes at random. Its sum
+async function has_file(name, size) {
+    const makes = 'rm -rf files && mkdir files && head -c "$2" /dev/urandom >"files/$1" && sha256sum <"files/$1"';
+    return `${await app(["sh", "-c", makes, "sh", name, `${size}`])}`.split(" ")[0];
+}
+
+// The browser has a file with that name, the same, and the folder has none any more
+async function is_downloaded(name, size, sum) {
+    const [download] = await until(`${name}, in the browser`, () => browser.downloads(name).length && browser.downloads(name));
+    await until(`all of ${name}`, () => download.state !== "inProgress", 60);
+    assert.equal(download.state, "completed");
+    assert.equal(download.size, size, "how big it is, as the browser knew when it began");
+    assert.equal(sum_of(readFileSync(`${downloads}/${name}`)), sum, "what was downloaded is not what was copied");
+    await until("nothing in the folder", async () => !(await in_client()));
+}
+
+async function begins_to_download() {
+    mkdirSync(downloads, { recursive: true });
+    await browser.downloads_to(downloads);
+}
+
+async function files_copied() {
+    await begins_to_download();
+    const [name, size] = ["Año 1, de Ñandú (😀).bin", 200 << 20];
+    const sum = await has_file(name, size);
+    const since = Date.now();
+    await app(["sh", "-c", 'cp "files/$1" ~/CLIENT/', "sh", name], "", 60);
+    const seconds = (Date.now() - since) / 1000;
+    // (the program had not ended before the browser had it all)
+    assert.equal(browser.downloads(name)[0]?.came, size);
+    await is_downloaded(name, size, sum);
+    // One that is empty, and one that is moved
+    await app(["sh", "-c", ">files/empty.txt && mv files/empty.txt ~/CLIENT/"]);
+    await until("the empty one", () => browser.downloads("empty.txt")[0]?.state === "completed");
+    assert.equal(readFileSync(`${downloads}/empty.txt`).length, 0);
+    return `${name}, of ${size >> 20} MB, in ${seconds.toFixed(1)} s, and an empty one`;
+}
+
+async function files_folder_refused() {
+    await begins_to_download();
+    await has_file("inside.txt", 10);
+    await assert.rejects(app(["sh", "-c", "cp -r files ~/CLIENT/"]), /cannot create directory|Operation not/);
+    // (what was copied before is seen there for a moment more)
+    await until("nothing in the folder", async () => !(await in_client()));
+    assert.deepEqual(browser.downloads(), []);
+    return "a folder is not taken, and nothing is downloaded";
+}
+
+// The files of the desktop with that folder in front. What is in it is chosen, all of it, and that key is struck with Ctrl:
+// "c" to copy it and "x" to cut it. Then it is pasted in the folder of the browser
+async function pastes_with(key) {
+    const window = await opens(...desk.files("files"));
+    person.click(...window);
+    person.strike("KeyA", "a", ["ctrl"]);
+    await sleep(500);
+    person.strike(`Key${key.toUpperCase()}`, key, ["ctrl"]);
+    await sleep(500);
+    person.strike("KeyL", "l", ["ctrl"]);
+    await sleep(500);
+    await run(strikes, typed_in_spanish("/home/ana/CLIENT"));
+    await sleep(500);
+    person.strike("Enter", "Enter");
+    await sleep(1500);
+    person.strike("KeyV", "v", ["ctrl"]);
+}
+
+async function files_pasted() {
+    await begins_to_download();
+    const [name, size] = ["Informe de año.pdf", 5 << 20];
+    const sum = await has_file(name, size);
+    await pastes_with("c");
+    await is_downloaded(name, size, sum);
+    return `${desk.files("files")[0][0]} copies ${name} there, and the browser has it`;
+}
+
+// One that is cut goes from where it was once the browser has it, and not if its download is cancelled
+async function files_cut() {
+    await begins_to_download();
+    const there = async (name) => `${await app(["ls", "-A", "files"])}`.trim() === name;
+    const [name, size] = ["cut.bin", 500 << 20];
+    await has_file(name, size);
+    await pastes_with("x");
+    const [download] = await until(`${name}, in the browser`, () => browser.downloads(name).length && browser.downloads(name));
+    await browser.cancels(download);
+    await until("the download cancelled", () => download.state === "canceled");
+    assert.ok(download.came < size, "it was there by then");
+    await until("nothing in the folder", async () => !(await in_client()));
+    await sleep(2000);
+    assert.ok(await there(name), "it is not where it was any more");
+    // What copied it asks what to do now: nothing
+    person.strike("Escape", "Escape");
+    await sleep(500);
+    await ends_the_apps();
+
+    const [another, small] = ["moved.bin", 5 << 20];
+    const sum = await has_file(another, small);
+    await pastes_with("x");
+    await is_downloaded(another, small, sum);
+    await until("it is not where it was", async () => there(""));
+    return "with its download cancelled it stays where it was, and once it is downloaded it goes";
+}
+
+// With a browser that is told that no site may download several files with nobody pressing anything in between
+// (check_browser.sh): it asks for each all the same, and lets go of it. Wherever each one ends up, it is not lost
+async function files_blocked() {
+    const names = ["1.txt", "2.txt", "3.txt"];
+    const makes = 'rm -rf files && mkdir files && for name; do echo "$name" >"files/$name"; done';
+    await app(["sh", "-c", makes, "sh", ...names]);
+    await app(["sh", "-c", 'for name; do mv "files/$name" ~/CLIENT/ || true; done', "sh", ...names], "", 30);
+    const left = `${await app(["ls", "-A", "files"])}`.split("\n").filter(Boolean);
+    assert.ok(left.length, "none is where it was");
+    const said = () => browser.js(`document.querySelector("#no_download span").innerText`);
+    await until("the notice of it", async () => (await said()) === left.at(-1));
+    const has = `${dirname(microphone)}/home/Downloads`;
+    const there = () => (existsSync(has) ? readdirSync(has) : []);
+    // (what is on its way has another name)
+    await until("all of what it took", () => !there().some((name) => name.endsWith(".crdownload")));
+    assert.deepEqual([...left, ...there()].sort(), names, "one is nowhere, or in two places");
+    await presses("#no_download button");
+    return `of ${names.length} that are moved it has ${there().length}, and says that the rest, which are where they were, are not`;
+}
+
+// A file of this machine to be dropped on the page, in a folder of this run: with those bytes, or with nothing but as big as
+// that, which takes no room here
+function local_file(name, holds) {
+    const path = `${dirname(microphone)}/dropped/${name}`;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, typeof holds === "number" ? "" : holds);
+    if (typeof holds === "number") truncateSync(path, holds);
+    return path;
+}
+
+// As big as it takes to look at them while they go: 2 GB went in some 5 seconds. They are cancelled long before all of
+// it is there
+const LARGE = 8 * 2 ** 30;
+
+// (the first one that is uploaded makes the folder)
+const in_upload = async () => `${await app(["sh", "-c", "[ ! -d ~/upload ] || ls -A ~/upload"])}`.trim();
+const drops = (files) => browser.drops(files, 400, 300);
+
+// The parts of the bar as they are seen: what each is called, what is said of it, how much of it has gone (of 100), what
+// it is (as "part goes") and where its edges are
+const parts = () => browser.js(`Array.from(document.querySelectorAll("#uploads .part"), (part) => ({
+    name: part.querySelector(".name").innerText, said: part.querySelector(".said").innerText, is: part.className,
+    share: parseInt(part.style.getPropertyValue("--share")), ...part.getBoundingClientRect().toJSON() }))`);
+
+// Until all of those have begun, and some of each has gone
+const all_go = (many) => until(`${many} that go`, async () => {
+    const going = (await parts()).filter(({ is, share }) => is === "part goes" && share > 0);
+    return going.length === many && going;
+});
+
+// There is no bar any more, and the desktop has all of the page
+async function no_bar() {
+    await until("no bar", async () => !(await browser.at("#uploads")));
+    await until("the desktop, as big as the page again", is_whole);
+}
+
+// What a check of these does, with nothing in the folder ~/upload before it nor after
+const with_none_there = (check) => async () => {
+    const clears = () => app(["sh", "-c", "[ ! -d ~/upload ] || find ~/upload -mindepth 1 -delete"]);
+    await clears();
+    try {
+        return await check();
+    } finally {
+        const all = "#uploads .all, #uploads .part .x";
+        for (let times = 0; times < 9 && (await browser.at(all)); times++) await presses(all);
+        rmSync(`${dirname(microphone)}/dropped`, { recursive: true, force: true });
+        await clears();
+    }
+};
+
+const files_dropped = with_none_there(async () => {
+    const [name, holds] = ["Año 1, de Ñandú (😀).bin", randomBytes(200 << 20)];
+    const [file, empty] = [local_file(name, holds), local_file("empty.txt", "")];
+    await browser.drags([file], 400, 300);
+    await until("where they go, over the page", () => browser.at("#drop_here"));
+    const since = Date.now();
+    await drops([file]);
+    assert.ok(!(await browser.at("#drop_here")), "it still says where they go");
+    await until("all of it", async () => (await parts())[0]?.is === "part done", 60);
+    const seconds = (Date.now() - since) / 1000;
+    const says = `${await app(["sh", "-c", 'stat --format=%U ~/upload/"$1" && sha256sum <~/upload/"$1"', "sh", name])}`;
+    assert.equal(says, `${USER}\n${sum_of(holds)}  -\n`);
+    await no_bar();
+    // One that is empty, and another of the same name
+    await drops([empty, file]);
+    await until("the others", async () => (await in_upload()) === ["Año 1, de Ñandú (😀) (1).bin", name, "empty.txt"].join("\n"));
+    await no_bar();
+    return `${name}, of ${holds.length >> 20} MB, in ${seconds.toFixed(1)} s, one with the same name, and an empty one`;
+});
+
+const files_dropped_two = with_none_there(async () => {
+    await drops([local_file("one.iso", LARGE), local_file("two.iso", LARGE)]);
+    const [one, two] = await all_go(2);
+    assert.deepEqual([one.name, two.name], ["one.iso", "two.iso"]);
+    assert.ok(Math.abs(one.width - two.width) <= 2 && one.right <= two.left, `${one.width} and ${two.width} pixels wide`);
+    // The X of one is of that one alone, and what is typed still goes to the desktop
+    const typed_in = "document.activeElement.outerHTML";
+    const before = await browser.js(typed_in);
+    await presses("#uploads .part .x");
+    const [left, ...others] = await until("the other, alone", async () => (await parts()).length === 1 && parts());
+    assert.deepEqual([left.name, others], ["two.iso", []]);
+    assert.equal(await browser.js(typed_in), before, "what is typed goes somewhere else");
+    const whole = await browser.js("innerWidth");
+    assert.ok(left.width > whole - 2, `it has ${left.width} pixels of ${whole}`);
+    await until("more of the other", async () => (await parts())[0].share > left.share);
+    await until("nothing of the one", async () => (await in_upload()).split("\n").length === 1);
+    assert.ok(!(await browser.at("#uploads .all")), "all of one can be cancelled");
+    await presses("#uploads .part .x");
+    await no_bar();
+    await until("nothing of any", async () => !(await in_upload()));
+    return `each had ${one.width} pixels, and the one left all of ${whole}`;
+});
+
+const files_dropped_cancel_all = with_none_there(async () => {
+    await drops([1, 2, 3, 4, 5].map((n) => local_file(`${n}.iso`, LARGE)));
+    await all_go(3);
+    assert.deepEqual((await parts()).map(({ is }) => is), [..."123"].map(() => "part goes").concat(["part waits", "part waits"]));
+    await presses("#uploads .all");
+    await no_bar();
+    await until("nothing of any", async () => !(await in_upload()));
+    // (nor does another begin after that)
+    await sleep(1000);
+    assert.deepEqual([await parts(), await in_upload()], [[], ""]);
+    return "of 5 there were 3 at once, and nothing is left of any";
+});
+
+// The bar takes its room from the desktop, and is not over it
+const files_bar_hides_nothing = with_none_there(async () => {
+    const title = '"Maximized"';
+    await opens(desk.maximized("Maximized", "#12a050"), title);
+    const [wide, high] = (await browser.js(PAGE_SIZE)).split("x").map(Number);
+    await until("the desktop, as big as the page", is_whole);
+    await drops([local_file("one.iso", LARGE)]);
+    await all_go(1);
+    const less = `${wide}x${high - BAR}`;
+    await until("the desktop, as big as what is left", async () => (await desk.size()) === less).catch(async ({ message }) =>
+        assert.fail(`${message}, ${less}: ${await desk.size()}`));
+    const { left, top, right, bottom } = await browser.js('document.querySelector("canvas").getBoundingClientRect().toJSON()');
+    assert.deepEqual([left, top, right, bottom], [0, BAR, wide, high]);
+    const fits = async () => {
+        const [left, top, width, height] = await desk.window(title);
+        return left >= 0 && top >= 0 && left + width <= wide && top + height <= high - BAR && [left, top, width, height];
+    };
+    const window = await until("the window, in what is left", fits);
+    // The mouse is where it is seen, and what it presses there hears it
+    const [x, y] = await browser.corner();
+    person.moves(x + 500, y + 400);
+    await until("the mouse", async () => (await desk.mouse()) === `500 ${400 - BAR}`).catch(async ({ message }) =>
+        assert.fail(`${message}: it is at ${await desk.mouse()}`));
+    await app(["pkill", "-x", APPS]).catch(() => {});
+    await app(["pkill", "-f", "Maximized"]).catch(() => {});
+    const [command, line] = desk.wheel;
+    const [at_x, at_y] = await opens(["sh", "-c", 'exec stdbuf -oL "$@" >wheel', "sh", ...command], line);
+    person.click(at_x, at_y + BAR);
+    await until("the click", async () => desk.turns(`${await app(["cat", "wheel"])}`) === "1");
+    assert.equal((await parts())[0]?.is, "part goes", "it had ended by then, and proves nothing");
+    await presses("#uploads .part .x");
+    await no_bar();
+    return `with the bar the desktop is ${less}, a window as big as it can be is at ${window}, and a click gets there`;
+});
+const BAR = 22; // how high it is
+
+const files_dropped_folder = with_none_there(async () => {
+    const inside = local_file("photos/one.jpg", "a picture");
+    await drops([dirname(inside), local_file("notes.txt", "some notes")]);
+    const refused = async () => (await parts()).find(({ is }) => is === "part failed");
+    const { name, said } = await until("the folder, refused", refused);
+    assert.deepEqual([name, said], ["photos", "folders can't be uploaded"]);
+    await until("what was not a folder", async () => (await in_upload()) === "notes.txt");
+    // It is there until it is closed
+    await sleep(4000);
+    assert.deepEqual((await parts()).map(({ name }) => name), ["photos"]);
+    await presses("#uploads .part .x");
+    await no_bar();
+    return `"${name}: ${said}", and what came with it is there`;
+});
+
+const files_dropped_no_room = async () => {
+    const [folder, size] = [`/home/${USER}/upload`, 50 << 20];
+    const as_root = (...command) => in_machine("boss", "sudo", ...command);
+    const uid = `${await app(["sh", "-c", "mkdir -p ~/upload && id -u"])}`.trim();
+    await as_root("mount", "-t", "tmpfs", "-o", `size=${size},uid=${uid},mode=755`, "alidesk-check", folder);
+    try {
+        return await with_none_there(async () => {
+            const file = local_file("large.iso", 4 * size);
+            await drops([file]);
+            const [{ is, said }] = await until("it, refused", async () => (await parts())[0]?.is === "part failed" && parts());
+            assert.deepEqual([is, said], ["part failed", "no room for it on the machine"]);
+            assert.equal(await in_upload(), "");
+            await presses("#uploads .part .x");
+            await no_bar();
+            return `"${basename(file)}: ${said}", and nothing is left of it`;
+        })();
+    } finally {
+        await as_root("umount", folder);
+    }
+};
 
 // What an app sees at the camera for some seconds: five pictures a second, small and in gray
 const [width, height] = [64, 36];
@@ -899,6 +1207,17 @@ const all = {
     "maximized window, as the page changes its size": maximized,
     // There is none in the container, where it could not be the snap. Nor is there a login
     ...(installed && {
+        "files, with several blocked": files_blocked, // before any other of those that the browser downloads
+        "files, copied": files_copied,
+        "files, a folder is refused": files_folder_refused,
+        "files, pasted": files_pasted,
+        "files, cut": files_cut,
+        "files, dropped": files_dropped,
+        "files, two are dropped": files_dropped_two,
+        "files, all are cancelled": files_dropped_cancel_all,
+        "files, their bar hides nothing": files_bar_hides_nothing,
+        "files, a folder is dropped": files_dropped_folder,
+        "files, with no room for them": files_dropped_no_room,
         Firefox: firefox,
         "which desktop is opened": the_one_chosen,
         "login gone": login_gone,

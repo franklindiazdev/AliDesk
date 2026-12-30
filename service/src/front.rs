@@ -8,6 +8,8 @@
 // the desktop: an address of this machine.
 //
 //   GET /desktop        the WebSocket
+//   GET /file/ID        a file that the desktop has for the browser, which its page was told of (files.rs)
+//   POST /upload        a file of the browser for the desktop (the same)
 //   GET /alive          what the page asks to know whether its login is still good: there is none to end
 //   GET anything else   a file of the viewer
 //
@@ -20,14 +22,14 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{self, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use axum::{Extension, Router};
 use hyper::client::conn::http1;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
@@ -36,7 +38,8 @@ use tokio::net::UnixStream;
 use tokio::time::{sleep, timeout};
 use tower_http::services::ServeDir;
 
-use crate::listen::Rarely;
+use crate::files::{download, upload};
+use crate::listen::{Rarely, Reached};
 use crate::lock;
 
 // What is served with no login, and to whom
@@ -49,11 +52,13 @@ pub struct Front {
 // How long the others are waited for
 #[derive(Clone, Copy)]
 pub(crate) struct Waits {
-    answer: Duration,     // the session, to be connected to and to answer the handshake
-    last_words: Duration, // the page, to take what a session that is leaving had said
+    pub(crate) answer: Duration, // the session, to be connected to and to answer the handshake
+    pub(crate) last_words: Duration, // the page, to take what a session that is leaving had said
+    pub(crate) unheard: Duration,    // the browser, for something more to come of a file that it uploads
 }
 
-pub(crate) const WAITS: Waits = Waits { answer: Duration::from_secs(5), last_words: Duration::from_secs(10) };
+pub(crate) const WAITS: Waits =
+    Waits { answer: Duration::from_secs(5), last_words: Duration::from_secs(10), unheard: Duration::from_secs(60) };
 
 // How much is read from one side before it is written to the other, in bytes
 const BUFFER: usize = 64 * 1024;
@@ -82,8 +87,19 @@ pub(crate) fn routes_with(front: Front, scheme: &'static str, waits: Waits) -> R
     let desktop = async move |State(front): State<Arc<Front>>, request: Request| {
         connect(&front.session, scheme, waits, std::future::pending(), request).await
     };
+    // (it is not asked for with a HEAD: the session gives it once)
+    let file = async move |State(front): State<Arc<Front>>,
+                           reached: Option<Extension<Reached>>,
+                           extract::Path(id): extract::Path<String>| {
+        download(&front.session, waits, std::future::pending(), reached.map(|Extension(reached)| reached), &id).await
+    };
+    let takes = async move |State(front): State<Arc<Front>>, request: Request| {
+        upload(&front.session, scheme, waits, std::future::pending(), request).await
+    };
     Router::new()
         .route("/desktop", get(desktop))
+        .route("/file/{id}", get(file).head(StatusCode::METHOD_NOT_ALLOWED))
+        .route("/upload", post(takes))
         .route("/alive", get(StatusCode::NO_CONTENT))
         .fallback_service(files)
         .layer(middleware::from_fn_with_state(front.clone(), guard))
@@ -175,10 +191,7 @@ pub(crate) async fn connect(
     let answered = answered.unwrap_or_else(|_| Err(format!("no answer in {} s", waits.answer.as_secs_f32())));
     let (answer, watch) = match answered {
         Ok(answered) => answered,
-        Err(why) => {
-            let why = format!("the session at {}: {why}", session.display());
-            return self::refuse(StatusCode::BAD_GATEWAY, NO_DESKTOP, &NO_SESSION, &why);
-        }
+        Err(why) => return no_desktop(session, &why),
     };
 
     // On its own, not in this call: the call ends with the 101
@@ -199,6 +212,12 @@ pub(crate) async fn connect(
         headers.insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
     }
     response
+}
+
+// What is answered when the session at that socket does not answer as one, and that is why
+pub(crate) fn no_desktop(session: &Path, why: &str) -> Response {
+    let why = format!("the session at {}: {why}", session.display());
+    refuse(StatusCode::BAD_GATEWAY, NO_DESKTOP, &NO_SESSION, &why)
 }
 
 // What a page that is not let through is answered. Why goes to the log

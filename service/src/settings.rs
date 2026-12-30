@@ -26,6 +26,8 @@ pub struct Settings {
     pub video: String,                // what makes their H.264: `auto`, `nvenc`, `vaapi`, `cpu` or `none`
     pub sound: bool,
     pub camera: bool,
+    pub downloads: bool,              // whether what is copied to ~/CLIENT goes to the browser
+    pub uploads: bool,                // whether what is dropped on the page is left in ~/upload
 }
 
 impl Default for Settings {
@@ -42,6 +44,8 @@ impl Default for Settings {
             video: "auto".to_owned(),
             sound: true,
             camera: true,
+            downloads: true,
+            uploads: true,
         }
     }
 }
@@ -190,6 +194,8 @@ mod tests {
             video: "auto".to_owned(),
             sound: true,
             camera: true,
+            downloads: true,
+            uploads: true,
         };
         assert_eq!(Settings::default(), usual);
         assert_eq!(Settings::read(&folder.0.join("config.toml")).unwrap(), None);
@@ -236,6 +242,8 @@ mod tests {
             video = "cpu"
             sound = false
             camera = false
+            downloads = false
+            uploads = false
         "#;
         let expected = Settings {
             address: Some("::1".parse().unwrap()),
@@ -249,6 +257,8 @@ mod tests {
             video: "cpu".to_owned(),
             sound: false,
             camera: false,
+            downloads: false,
+            uploads: false,
         };
         assert_eq!(read(&folder, says).unwrap(), expected);
     }

@@ -11,6 +11,7 @@ use remote_protocol::{ToCompositor, ToDesktop, VERSION};
 
 use crate::camera::Camera;
 use crate::desktop::{DesktopId, FromDesktop, Kind, ToDesktopQueue, ToSound};
+use crate::files::Files;
 use crate::video::Video;
 use crate::window::Window;
 
@@ -31,6 +32,8 @@ pub struct Page {
     hears: Option<ToDesktopQueue>, // its connection for sound, kept open here too, whether there is sound or not
     camera: Option<Camera>, // what goes between its camera and the device the apps see it on. None: there is none
     blind: Option<ToDesktopQueue>, // its connection for the camera, kept open, when there is none to send it
+    files: Option<Files>, // what gives files to its browser (files.rs), which is told which page there is
+    takes_files: bool,    // those that are dropped on it are kept on this machine
     video: Option<Box<dyn Video>>, // where the encoders for what moves come from. None: nothing goes as video
     start: Instant,
 }
@@ -52,6 +55,8 @@ impl Page {
             hears: None,
             camera: None,
             blind: None,
+            files: None,
+            takes_files: false,
             video,
             start: Instant::now(),
         }
@@ -86,6 +91,10 @@ impl Page {
                 eprintln!("Desktop connected");
                 self.viewer = Some(Viewer { id: desktop, queue, shows_video: false });
                 self.send(ToDesktop::Hello { version: VERSION });
+                if self.takes_files {
+                    self.send(ToDesktop::TakesFiles);
+                }
+                self.tell_files();
                 Some(Said::Came)
             }
             FromDesktop::Disconnected { desktop } => {
@@ -98,6 +107,7 @@ impl Page {
                 }
                 eprintln!("Desktop disconnected");
                 self.viewer = None;
+                self.tell_files();
                 Some(Said::Left)
             }
             // What a desktop that is no longer the one connected says no longer counts
@@ -178,6 +188,12 @@ impl Page {
         self.camera = Some(camera);
     }
 
+    // The files of the desktop go to the page that has it, from now on. `takes_files`: and those of its browser come here
+    pub fn set_files(&mut self, files: Files, takes_files: bool) {
+        (self.files, self.takes_files) = (Some(files), takes_files);
+        self.tell_files();
+    }
+
     // How many processes have held the camera's device open for a moment, up to now, but this one
     pub fn camera_held(&mut self, holders: u32) {
         let now = self.now();
@@ -190,6 +206,14 @@ impl Page {
     fn tell_sound(&self, event: FromDesktop) {
         if let Some(sound) = &self.sound {
             let _ = sound.send(event);
+        }
+    }
+
+    // Which page has the desktop now, for the files to go to it. What they have of the one before is let go of: its
+    // connection closes once nobody has its queue
+    fn tell_files(&self) {
+        if let Some(files) = &self.files {
+            files.page_is(self.viewer.as_ref().map(|viewer| viewer.queue.clone()));
         }
     }
 
@@ -206,6 +230,7 @@ mod tests {
     use super::*;
     use crate::camera::Work;
     use crate::desktop::{Opener, Queued, queue};
+    use crate::files::Files;
     use crate::video::{Encoder, Picture};
     use crate::window::ByteOrder;
 
@@ -319,6 +344,29 @@ mod tests {
         assert!(!page.is_there() && leaves(&mut page, 2).is_none());
         // Now it is
         assert!(matches!(connects(&mut page, 4, Kind::Windows, "a", true).0, Some(Said::Came)));
+    }
+
+    // The files are given by another connection (files.rs), which is told where the page is
+    #[test]
+    fn the_page_is_told_that_files_are_taken() {
+        for takes_files in [true, false] {
+            let mut page = Page::new(None);
+            let files = Files::new();
+            page.set_files(files.clone(), takes_files);
+            let mut first = comes(&mut page, 1, "a");
+            assert_eq!(sent(&mut first), HELLO);
+            assert_eq!(sent(&mut first), takes_files.then_some(ToDesktop::TakesFiles));
+            let _offered = files.offer("a".as_ref(), None).ok().unwrap();
+            assert!(matches!(sent(&mut first), Some(ToDesktop::File { .. })));
+
+            // Its connection is closed all the same when another comes, and with none there is nobody to give one to
+            let mut second = comes(&mut page, 2, "b");
+            assert!(is_closed(&mut first));
+            let _offered = files.offer("a".as_ref(), None).ok().unwrap();
+            assert!(leaves(&mut page, 1).is_none() && files.offer("a".as_ref(), None).is_ok());
+            assert!(leaves(&mut page, 2).is_some() && files.offer("a".as_ref(), None).is_err());
+            assert_eq!(sent(&mut second), HELLO);
+        }
     }
 
     // Encoders for any window, that would have all of it go as video. What their pictures have is of no matter here
