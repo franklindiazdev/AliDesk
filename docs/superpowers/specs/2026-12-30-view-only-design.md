@@ -42,8 +42,11 @@ once, and knowing who the person that watches is (a link only tells their addres
   several times what fits in a second: the next one then waits until it has been paid. Tried on a recording of the
   desktop at 1200×848: 150k asked, 92k on average, 140k in the worst 5 seconds, 359k in the worst second. The picture
   gets better by itself for 3 seconds after nothing moves, and then nothing is sent.
-- The processor makes these videos, whatever `video` says in the settings: some 2 to 5 ms a picture. Each view has a
-  thread with less priority than the desktop. There are 8 views of a desktop at the most.
+- The processor makes these videos, whatever `video` says in the settings: with a desktop of 1920×1080 where all
+  changes, some 6 ms for a picture 640 wide and 15 for one 1280 wide. Each view has a thread with less priority than the
+  desktop. There are 8 views of a desktop at the most.
+- Over a link that takes less than the bitrate asked, pictures go one at a time, each once the one before is shown: what
+  is seen is as old as a picture takes to arrive, and not more and more.
 - Limits: `bitrate` from `20k` to `20m`, `fps` from 1 to 30, `width` from 160 to 3840, and never wider than the desktop.
 - **A desktop that was opened with an older AliDesk must never take a view for a page**, which would give it the
   desktop. The service asks the session first if it has views, in a way that an older one answers no.

@@ -400,8 +400,8 @@ What to know of it:
   changes at once, that picture goes whole, and the next ones wait until there is room for them. With a low one, what
   moves is blurred, and gets sharp once it is still.
 - A window that nobody sees, as one that is minimized or a tab behind another, takes nothing until somebody does.
-- A desktop can be watched in 8 windows at once. Each has its own video, which takes the processor of the machine some 2
-  to 5 ms for each picture.
+- A desktop can be watched in 8 windows at once. Each has its own video, made by the processor of the machine: with a
+  desktop of 1920×1080 where all changes, some 6 ms for each picture 640 wide, and 15 for one 1280 wide.
 - A desktop that was opened with an AliDesk from before there was this can't be watched until it is closed and opened
   again.
 

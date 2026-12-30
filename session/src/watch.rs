@@ -8,6 +8,7 @@
 // makes the copy as small as they want it (scale.rs) and a picture of their video of that (video.rs), when it is time
 // for one (pace.rs). So one who takes long in nothing holds back the desktop nor the rest, and misses what it could not
 // take
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,10 @@ const MOST: usize = 8;
 // How much a picture is worth: once nothing changes, the ones that come are of the same, each better than the one
 // before for as many bits. After so many seconds of them there is nothing left to be better
 const BETTER_FOR: u32 = 3;
+
+// How long a picture may take from when it goes until it is shown, for others to go before it is. With less, a link
+// that takes all of it but is a long one would have few; with more, what is seen gets to be old
+const AHEAD: Duration = Duration::from_millis(700);
 
 // How much of a processor the threads of these leave to the rest of what runs, which includes the desktop: as `nice`
 // has it
@@ -237,10 +242,11 @@ struct Video {
     wanted: Wanted,
     queue: ToDesktopQueue,
     pace: Pace,
-    made_by: Option<Maker>, // of the desktop at the size it has. None: it has been seen at none
-    seen: u64,              // the number of the shot its last picture is of
-    again: u32,             // how many more pictures of that one there are to be, if there is no other
-    flying: u32,            // the pictures that were sent and are not shown yet
+    made_by: Option<Maker>,     // of the desktop at the size it has. None: it has been seen at none
+    seen: u64,                  // the number of the shot its last picture is of
+    again: u32,                 // how many more pictures of that one there are to be, if there is no other
+    flying: VecDeque<Duration>, // when each picture went that was sent and is not shown yet
+    ahead: u32,                 // how many of those there may be
 }
 
 struct Maker {
@@ -252,18 +258,18 @@ struct Maker {
 impl Video {
     fn new(wanted: Wanted, queue: ToDesktopQueue) -> Video {
         let pace = Pace::new(wanted.bits, wanted.pictures);
-        Video { wanted, queue, pace, made_by: None, seen: 0, again: 0, flying: 0 }
+        Video { wanted, queue, pace, made_by: None, seen: 0, again: 0, flying: VecDeque::new(), ahead: 1 }
     }
 
     // The time is `now`, the desktop looks like that, and `shown` more pictures were: sends another, if there is
     // something to see in it and it is time for one
     fn turn(&mut self, now: Duration, shot: Option<&Shot>, shown: u32) -> Then {
-        self.flying = self.flying.saturating_sub(shown);
+        self.were_shown(now, shown);
         let Some(shot) = shot else { return Then::Waits };
         if shot.number != self.seen {
             (self.seen, self.again) = (shot.number, BETTER_FOR * self.wanted.pictures + 1);
         }
-        if self.again > 0 && self.flying < self.most_flying() && now >= self.pace.next() {
+        if self.again > 0 && self.has_room() && now >= self.pace.next() {
             match self.sends(now, shot) {
                 Ok(()) => self.again -= 1,
                 Err(why) => {
@@ -275,13 +281,28 @@ impl Video {
             }
         }
         // (one that is shown is news)
-        if self.again == 0 || self.flying >= self.most_flying() { Then::Waits } else { Then::Until(self.pace.next()) }
+        if self.again == 0 || !self.has_room() { Then::Waits } else { Then::Until(self.pace.next()) }
     }
 
-    // As many as fit in half a second: with more, who watches over a link that takes less than they said would be shown
-    // what happened longer and longer ago. (With two there is always one on its way)
-    fn most_flying(&self) -> u32 {
-        (self.wanted.pictures / 2).max(2)
+    // That many pictures more were shown. One more than until now may be on its way if it would still be shown in time,
+    // with all of them one behind another in a link that is full; but no more than go in that time. One that was late
+    // is because the link takes less than was said, or something held it, and what is seen is that old: they go one at
+    // a time until there is room for more
+    fn were_shown(&mut self, now: Duration, shown: u32) {
+        let most = (self.wanted.pictures * AHEAD.as_millis() as u32 / 1000).max(2);
+        for _ in 0..shown {
+            let Some(went) = self.flying.pop_front() else { return };
+            let took = now.saturating_sub(went);
+            if took > AHEAD {
+                self.ahead = 1;
+            } else if self.ahead < most && took * (self.ahead + 1) <= AHEAD * self.ahead {
+                self.ahead += 1;
+            }
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.flying.len() < self.ahead as usize
     }
 
     // An error says why it can't be, if it is not that the connection is gone
@@ -300,7 +321,7 @@ impl Video {
             self.says(ToWatcher::Video { codec, width: size[0], height: size[1] })?;
         }
         self.pace.sent(now, picture.data.len());
-        self.flying += 1;
+        self.flying.push_back(now);
         self.says(ToWatcher::Picture { key: picture.key, data: picture.data })
     }
 
@@ -361,12 +382,14 @@ mod tests {
         let mut video = Video::new(WANTED, queue);
         assert_eq!(video.turn(Duration::ZERO, None, 0), Then::Waits);
         let first = shot(1, SIZE, 50);
-        assert_eq!(video.turn(Duration::ZERO, Some(&first), 0), Then::Until(FIFTH));
+        // (until that is shown it is not known how long it takes)
+        assert_eq!(video.turn(Duration::ZERO, Some(&first), 0), Then::Waits);
         assert!(begins(&told(&mut queued), SIZE));
         // It is the same, but each picture of it is better than the one before: some more go, and then none
         let (now, pictures) = settles(&mut video, &mut queued, FIFTH, &first);
         assert_eq!((pictures, now), (15, FIFTH * 15));
-        assert_eq!(video.turn(FIFTH * 100, Some(&first), 1), Then::Waits);
+        assert_eq!(video.turn(now, Some(&first), 1), Then::Waits);
+        assert_eq!(video.turn(FIFTH * 100, Some(&first), 0), Then::Waits);
         assert_eq!(told(&mut queued), []);
         // Another goes at once
         let second = shot(2, SIZE, 200);
@@ -376,27 +399,35 @@ mod tests {
 
     // Or what it is shown would be further and further behind
     #[test]
-    fn no_more_than_half_a_second_goes_ahead_of_who_watches() {
-        for (pictures, ahead) in [(1, 2), (5, 2), (10, 5), (30, 15)] {
+    fn no_more_goes_ahead_of_who_watches_than_is_shown_in_time() {
+        const SOON: Duration = Duration::from_millis(10);
+        for (pictures, most) in [(1, 2), (5, 3), (10, 7), (30, 21)] {
             let (queue, mut queued) = queue();
             let mut video = Video::new(Wanted { pictures, bits: 20_000_000, ..WANTED }, queue);
-            let second = Duration::from_secs(1);
-            let turns = |video: &mut Video, from: u32, shown: u32| {
-                let of = |turn: u32| shot(turn.into(), SIZE, turn as u8);
-                (from..from + 40).map(|turn| video.turn(second * turn, Some(&of(turn)), shown)).last()
+            let (mut now, mut number) = (Duration::ZERO, 0);
+            // Another desktop, when there may be another picture. Soon after, so many times, all that went is shown
+            // (and saying it of more than there were is of no matter)
+            let mut goes = |video: &mut Video, times: u32| {
+                number += 1;
+                now += Duration::from_secs(1) / pictures + SOON * 3;
+                let another = shot(number, SIZE, number as u8);
+                let then = video.turn(now, Some(&another), 0);
+                (1..=times).for_each(|time| _ = video.turn(now + SOON * time, Some(&another), u32::MAX));
+                then
             };
-            assert_eq!(turns(&mut video, 1, 0), Some(Then::Waits));
-            assert_eq!(told(&mut queued).len(), ahead + 1, "with {pictures} a second");
-            // One that is shown makes room for another
-            video.turn(second * 50, Some(&shot(50, SIZE, 50)), 1);
-            assert!(goes_on(&told(&mut queued)));
-            assert_eq!(turns(&mut video, 60, 0), Some(Then::Waits));
-            assert_eq!(told(&mut queued), []);
-            // And saying it of more than there were makes no more than that
-            assert_eq!(turns(&mut video, 100, 0), Some(Then::Waits));
-            video.turn(second * 200, Some(&shot(200, SIZE, 50)), u32::MAX);
-            turns(&mut video, 201, 0);
-            assert_eq!(told(&mut queued).len(), ahead);
+            // Until the first is shown there is no other
+            let last = (0..40).map(|_| goes(&mut video, 0)).last();
+            assert_eq!(last, Some(Then::Waits));
+            assert!(begins(&told(&mut queued), SIZE));
+            // With each shown at once there may be more and more, as many as go in that time
+            (0..40).for_each(|_| _ = goes(&mut video, 2));
+            told(&mut queued);
+            (0..40).for_each(|_| _ = goes(&mut video, 0));
+            assert_eq!(told(&mut queued).len(), most, "with {pictures} a second");
+            // Those took long, so they go one at a time
+            goes(&mut video, 1);
+            (0..40).for_each(|_| assert_eq!(goes(&mut video, 0), Then::Waits));
+            assert!(goes_on(&told(&mut queued)), "with {pictures} a second");
         }
     }
 
@@ -415,6 +446,16 @@ mod tests {
         assert!(begins(&told(&mut queued), [160, 120]));
     }
 
+    // One where all changes each time: squares of 8 pixels, each of any light
+    fn busy(number: u64) -> Shot {
+        let mut desktop = shot(number, [640, 360], 0);
+        for (at, pixel) in desktop.pixels.chunks_exact_mut(4).enumerate() {
+            let square = (at / 8 % 80 + at / 640 / 8 * 80) as u32;
+            pixel.fill(((square + number as u32 * 3600).wrapping_mul(2_654_435_761) >> 24) as u8);
+        }
+        desktop
+    }
+
     // With all of it changing each time, for 20 seconds
     #[test]
     fn it_takes_no_more_than_the_bits_that_are_wanted() {
@@ -422,14 +463,10 @@ mod tests {
         let mut video = Video::new(WANTED, queue);
         let (mut now, mut bytes) = (Duration::ZERO, 0);
         for number in 1.. {
-            let mut desktop = shot(number, [640, 360], 0);
-            // Squares of 8 pixels, each of any light
-            for (at, pixel) in desktop.pixels.chunks_exact_mut(4).enumerate() {
-                let square = (at / 8 % 80 + at / 640 / 8 * 80) as u32;
-                pixel.fill(((square + number as u32 * 3600).wrapping_mul(2_654_435_761) >> 24) as u8);
-            }
-            let then = video.turn(now, Some(&desktop), 1);
+            let desktop = busy(number);
+            video.turn(now, Some(&desktop), 0);
             bytes += std::iter::from_fn(|| queued.try_recv().ok()).map(|message| message.len()).sum::<usize>();
+            let then = video.turn(now, Some(&desktop), 1);
             let Then::Until(at) = then else { panic!("{then:?}") };
             now = at;
             if now > Duration::from_secs(20) {
@@ -439,6 +476,56 @@ mod tests {
         let bits = bytes * 8 / 20;
         // (with half a second that is lent)
         assert!((75_000..155_000).contains(&bits), "{bits} bits a second");
+    }
+
+    // How old what is seen gets, over a link that takes that many bits a second and gives them after that long,
+    // with all of the desktop changing for 20 seconds: how long each picture took to be shown, from the shortest
+    fn takes_over(link: u32, delay: Duration, wanted: Wanted) -> Vec<Duration> {
+        let (queue, mut queued) = queue();
+        let mut video = Video::new(wanted, queue);
+        let (mut free, mut on_their_way, mut took) = (Duration::ZERO, VecDeque::new(), Vec::new());
+        let (mut desktop, every) = (busy(1), Duration::from_millis(5));
+        for turn in 0..4000 {
+            let now = every * turn;
+            let mut shown = 0;
+            while on_their_way.front().is_some_and(|(_, at)| *at <= now) {
+                let (sent, at): (Duration, Duration) = on_their_way.pop_front().unwrap();
+                took.push(at - sent);
+                shown += 1;
+            }
+            // (it changes as often as they want to see it)
+            let number = 1 + u64::from(turn) * u64::from(wanted.pictures) / 200;
+            if number != desktop.number {
+                desktop = busy(number);
+            }
+            video.turn(now, Some(&desktop), shown);
+            while let Ok(bytes) = queued.try_recv() {
+                free = free.max(now) + Duration::from_secs_f64(bytes.len() as f64 * 8.0 / f64::from(link));
+                if matches!(ToWatcher::decode(&bytes), Ok(ToWatcher::Picture { .. })) {
+                    on_their_way.push_back((now, free + delay));
+                }
+            }
+        }
+        took.sort();
+        took
+    }
+
+    #[test]
+    fn over_a_link_that_takes_less_than_is_wanted_what_is_seen_is_not_old() {
+        for (bits, pictures, link) in [(150_000, 5, 100_000), (500_000, 5, 200_000), (2_000_000, 10, 600_000)] {
+            let took = takes_over(link, Duration::from_millis(20), Wanted { bits, pictures, ..WANTED });
+            let (half, most) = (took[took.len() / 2], took[took.len() * 95 / 100]);
+            let what = format!("{bits} bits and {pictures} pictures over {link}: {half:?}, {most:?}, {}", took.len());
+            assert!(half < Duration::from_millis(800) && most < Duration::from_millis(1100), "{what}");
+            // Nor does the link wait for them
+            assert!(took.len() >= 20, "{what}");
+        }
+        // One that takes it all has as many as are wanted, though it is a long one
+        for (pictures, delay) in [(5, 150), (30, 300)] {
+            let wanted = Wanted { bits: 2_000_000, pictures, ..WANTED };
+            let shown = takes_over(100_000_000, Duration::from_millis(delay), wanted).len() as u32;
+            assert!(shown >= pictures * 20 * 3 / 5, "{shown} of {pictures} a second, over {delay} ms");
+        }
     }
 
     #[test]

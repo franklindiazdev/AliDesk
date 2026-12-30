@@ -15,6 +15,14 @@ const AGAIN_MS = 3000;
 // a browser may take many minutes to notice
 const SILENT_MS = 25_000;
 
+// How each video is to be decoded, as in the page that has the desktop (viewer/web/remote_display.js): each picture as
+// soon as it is given, and by the processor if the browser can, as some decoders of a graphics card hold pictures back
+// whatever they are asked
+const DECODING = { optimizeForLatency: true, hardwareAcceleration: "prefer-software" };
+
+// With pictures given to the decoder and none that comes out of it for this long, it is stuck
+const DECODE_MS = 2000;
+
 // What is said of what the service answers as it is asked if the view is good. It is asked as a browser does not say
 // why a WebSocket was not opened
 const SAYS = {
@@ -41,7 +49,7 @@ function begin() {
     const at = `${location.origin.replace("http", "ws")}${location.pathname}/video${location.search}`;
     const socket = new WebSocket(at);
     socket.binaryType = "arraybuffer";
-    let [decoder, parts, silent, is_gone] = [null, [], null, false];
+    let [decoder, parts, silent, stuck, is_gone] = [null, [], null, null, false];
     let given = 0; // the pictures that were given to the decoders
     let waiting = 0; // the ones of them that are not seen yet
     let owed = 0; // and the ones that were, and it was not said
@@ -51,6 +59,7 @@ function begin() {
         if (is_gone) return false;
         is_gone = true;
         clearTimeout(silent);
+        clearTimeout(stuck);
         document.removeEventListener("visibilitychange", tells);
         if (decoder && decoder.state !== "closed") decoder.close();
         socket.close();
@@ -62,6 +71,12 @@ function begin() {
     const hears = () => {
         clearTimeout(silent);
         silent = setTimeout(lost, SILENT_MS);
+    };
+    // The session sends no more until some are seen, and says that it is there all the same: without this, one that
+    // gives nothing would never be given up on
+    const decodes = () => {
+        clearTimeout(stuck);
+        if (waiting > 0) stuck = setTimeout(lost, DECODE_MS);
     };
     // The session waits for this to send more, so a window that nobody sees takes nothing
     const tells = () => {
@@ -77,6 +92,7 @@ function begin() {
         frame.close();
         says("");
         waiting -= 1;
+        decodes();
         owed += 1;
         tells();
     };
@@ -91,14 +107,16 @@ function begin() {
             decoder?.close();
             // (what was left in it will not be seen, and is waited for all the same)
             [owed, waiting] = [owed + waiting, 0];
+            decodes();
             tells();
             decoder = new VideoDecoder({ output: shows, error: fails });
-            decoder.configure({ codec, optimizeForLatency: true });
+            decoder.configure({ codec, ...DECODING });
         } else if (message[0] === PICTURE) {
             const type = message[1] === 1 ? "key" : "delta";
             decoder.decode(new EncodedVideoChunk({ type, timestamp: given, data: message.subarray(6) }));
             given += 1;
             waiting += 1;
+            if (waiting === 1) decodes();
         }
     };
 

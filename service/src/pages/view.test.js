@@ -105,7 +105,8 @@ test("the desktop is shown as its pictures come, and each is said to be", async 
     assert.equal(socket.binaryType, "arraybuffer");
     socket.hears(video("avc1.64001F", 640, 360));
     const [decoder] = did.decoders;
-    assert.deepEqual(decoder.config, { codec: "avc1.64001F", optimizeForLatency: true });
+    const how = { optimizeForLatency: true, hardwareAcceleration: "prefer-software" };
+    assert.deepEqual(decoder.config, { codec: "avc1.64001F", ...how });
     socket.hears(picture(true, 0, 0, 0, 1, 103));
     socket.hears(picture(false, 9));
     const [first, second] = decoder.given;
@@ -272,6 +273,42 @@ test("a decoder that fails has it begin again, and one that can't be says so", a
     assert.equal(did.said.textContent, "This browser can't show it: it has no H.264. Use another one.");
     mock.timers.tick(600_000);
     assert.deepEqual([did.sockets.length, did.sockets[1].closed], [2, true]);
+});
+
+// The session sends no more until some are shown, and goes on saying that it is there: with nothing done it would be so
+// for ever
+test("a decoder that keeps what it is given has it begin again", async () => {
+    const did = await page();
+    const [socket] = did.sockets;
+    socket.hears(video("avc1.64001F", 640, 360));
+    socket.hears(picture(true, 1));
+    // One that takes its time is not one of those, as long as something comes of it
+    for (let times = 0; times < 5; times += 1) {
+        mock.timers.tick(1500);
+        socket.hears(picture(false, 2));
+        did.decoders[0].gives(640, 360);
+    }
+    assert.equal(socket.closed, false);
+    mock.timers.tick(1999);
+    assert.equal(socket.closed, false);
+    mock.timers.tick(1);
+    await settled();
+    assert.deepEqual([socket.closed, did.decoders[0].state, did.asked], [true, "closed", [ALIVE]]);
+    mock.timers.tick(3000);
+    assert.equal(did.sockets.length, 2);
+
+    // With all of them seen it waits for nothing, though nothing moves for long
+    const [, other] = did.sockets;
+    other.hears(video("avc1.64001F", 640, 360));
+    other.hears(picture(true, 1));
+    did.decoders[1].gives(640, 360);
+    mock.timers.tick(20_000);
+    assert.equal(other.closed, false);
+    // Nor for what was left in the decoder of the video before
+    other.hears(picture(false, 2));
+    other.hears(video("avc1.64001E", 320, 480));
+    mock.timers.tick(20_000);
+    assert.equal(other.closed, false);
 });
 
 test("a browser that has nothing to decode with is told so", async () => {
